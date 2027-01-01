@@ -22,3 +22,22 @@ test_nothing_in_the_bucket_can_be_read_without_the_password() {
   store copy $A/Documents/zebracrossing-plans.txt :s3:laptop/clear; look
   for word in zebracrossing "pineapple is hidden"; do can_read "$word" || fail "the search does not even find '$word' in clear"; done
 }
+
+s3() { curl -s --aws-sigv4 aws:amz:us-east-1:s3 -u "$@"; }   # login, then what curl takes
+test_the_key_of_the_laptop_cannot_delete_an_old_version_nor_the_rules() {
+  put $A/letter.txt "dear bank"
+  init_s3 laptop || fail "init ended with $?"
+  back_up; local key=laptop:throwaway-key-of-laptop admin=admin:throwaway-admin object version code
+  object=$(store lsf -R --files-only ":s3:laptop/laptop/snapshots"); object=laptop/snapshots/$object
+  version=$(s3 $admin "$STORE/laptop?versions&prefix=$object" | sed -E 's/.*<VersionId>([^<]+)<.*/\1/' | tail -n 1)
+  [[ $version =~ ^[0-9a-zA-Z-]+$ ]] || fail "no version of $object was found: $version"
+  refused() { code=$(s3 $key -o /dev/null -w '%{http_code}' "$@"); [[ $code == 403 ]] || fail "the store answered $code to: $*"; }
+  # the key may delete the file, and then the version is an old one
+  code=$(s3 $key -o /dev/null -w '%{http_code}' -X DELETE "$STORE/laptop/$object"); [[ $code == 204 ]] || fail "the key cannot delete a file: $code"
+  refused -X DELETE "$STORE/laptop/$object?versionId=$version"
+  refused -X PUT -d '<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>' "$STORE/laptop?versioning"
+  refused -X DELETE "$STORE/laptop?lifecycle"
+  [[ $(s3 $admin "$STORE/laptop?versions&prefix=$object") == *"$version"* ]] || fail "the old version is gone"
+  [[ $(s3 $admin "$STORE/laptop?versioning") == *Enabled* ]] || fail "the versions are switched off"
+  [[ $(s3 $admin "$STORE/laptop?lifecycle") == *'<NoncurrentDays>30<'* ]] || fail "the rule of 30 days is gone"
+}

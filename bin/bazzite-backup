@@ -29,6 +29,7 @@ usage: $NAME <command> [options]
   restore <path> [--from <backup>]
                      bring a file or folder back beside the original, from the
                      newest backup that holds it, or from the named one
+  delete <backup>    show a backup, ask, and delete it
   restic <args...>   run restic against the configured repository
   status             timer, last result, latest snapshots
   reachable          exit 0 if the backend answers (used by ExecCondition)
@@ -349,6 +350,11 @@ cmd_restore() { # <path> [--from <backup>]
   echo "restored from backup $id of $day: $(dirname -- "$path")/$name"
 }
 
+# ---------------------------------------------------------------- delete ----
+cmd_delete() { # <backup>
+  die "delete does nothing yet"
+}
+
 # ------------------------------------------------------------- reachable ----
 cmd_reachable() {
   load_config
@@ -593,6 +599,7 @@ case ${1:-} in
   run)       become_root "$@"; cmd_run ;;
   history)   become_root "$@"; shift; cmd_history "$@" ;;
   restore)   become_root "$@"; shift; cmd_restore "$@" ;;
+  delete)    become_root "$@"; shift; cmd_delete "$@" ;;
   restic)    become_root "$@"; shift; load_config; exec restic "$@" ;;
   status)    become_root "$@"; cmd_status ;;
   reachable) cmd_reachable ;;

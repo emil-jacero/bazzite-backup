@@ -1,7 +1,7 @@
 # The made-up laptop of the tests: two people, homes as on Bazzite, and the programs that the script calls.
 FROM docker.io/restic/restic:0.19.1 AS restic
 FROM registry.fedoraproject.org/fedora:45
-RUN dnf -y -q install acl curl diffutils findutils jq rclone sudo util-linux util-linux-script && dnf -q clean all
+RUN dnf -y -q install acl curl diffutils findutils jq rclone socat sudo util-linux util-linux-script && dnf -q clean all
 COPY --from=restic /usr/bin/restic /usr/bin/restic
 # /home is a link to /var/home on Atomic, while passwd says /home
 RUN rm -rf /home && mkdir -p /var/home && ln -s var/home /home \

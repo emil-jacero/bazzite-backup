@@ -20,19 +20,24 @@ trap down EXIT
 "$ENGINE" run -d --name "$N-store" --network "$N" --network-alias store \
   -e RUSTFS_ACCESS_KEY=admin -e RUSTFS_SECRET_KEY=throwaway-admin -e RUSTFS_CHECK_UPDATE=false "$STORE_IMAGE" >/dev/null
 
-# Two buckets, each with a key of its own that opens no other. The key has the name of the bucket.
+# Two buckets, each with a key of its own that opens no other. The key has the name of the bucket. They get what every bucket on a well
+# kept store gets: versions, a rule that clears old ones after 30 days, and a policy that lets the key delete files but no old version.
 "$ENGINE" exec -i "$N-store" sh -s >/dev/null <<'X'
 set -e
 export RC_CONFIG_DIR=/tmp/rc
 i=0; until curl -s -o /dev/null http://127.0.0.1:9000/; do i=$((i+1)); [ $i -lt 60 ] || exit 1; sleep 1; done; sleep 2
 rc alias set store http://127.0.0.1:9000 admin throwaway-admin
+cat > /tmp/rule.json <<'P'
+{"rules":[{"id":"old-versions","status":"Enabled","prefix":"","noncurrentVersionExpiration":{"noncurrentDays":30},"expiredObjectDeleteMarker":true}]}
+P
 for b in laptop second; do
 cat > /tmp/$b.json <<P
 {"Version":"2012-10-17","Statement":[
  {"Effect":"Allow","Resource":["arn:aws:s3:::$b"],"Action":["s3:ListBucket","s3:GetBucketLocation","s3:ListBucketMultipartUploads"]},
  {"Effect":"Allow","Resource":["arn:aws:s3:::$b/*"],"Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"]}]}
 P
-rc bucket create store/$b
+rc bucket create store/$b --with-versioning
+rc bucket lifecycle rule import store/$b /tmp/rule.json
 rc admin policy create store $b /tmp/$b.json
 rc admin user add store $b throwaway-key-of-$b
 rc admin policy attach store $b --user $b
