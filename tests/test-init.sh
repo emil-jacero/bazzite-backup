@@ -57,8 +57,10 @@ test_init_goes_to_s3_when_the_old_settings_are_for_the_restic_server() {
 test_init_a_second_time_keeps_the_settings_and_the_backups() {
   init_s3 laptop || fail "the first init ended with $?"
   back_up; local first=$ID
+  echo KEEP_MONTHLY=24 >> /etc/bazzite-backup/config   # set by hand
   timeout 120 $BB init --yes </dev/null || fail "the second init ended with $?"
   back_up
+  grep -qx KEEP_MONTHLY=24 /etc/bazzite-backup/config || fail "the number that was set by hand is gone"
   [[ $(ids | head -n 1) == "$first" ]] || fail "the backup from before is gone"
   (( $(ids | wc -l) == 2 )) || fail "there are $(ids | wc -l) backups, and not 2"
 }

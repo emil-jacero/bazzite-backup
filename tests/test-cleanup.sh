@@ -57,6 +57,7 @@ test_cleanup_keeps_14_days_8_weeks_and_12_months_when_nothing_else_is_set() {
   quiet $BB run
   left_as "$before" 14 8 12
   (( $(room) < 8000000 )) || fail "the old backups are gone from the list, and still take their room"
+  all_come_back
 }
 
 test_cleanup_goes_by_the_numbers_of_the_settings_file() {
@@ -150,7 +151,12 @@ test_cleanup_reads_a_part_of_the_data_and_tells_what_is_damaged() {
   # 2 % of them is one file, drawn by lot. Now and then that is one of the few that are whole
   for _ in 1 2 3 4 5; do
     days_pass 8; timeout 180 $BB run </dev/null || fail "the backup counts as failed: run ended with $?"
-    if says_failed; then return 0; fi
+    if says_failed; then
+      # a week later another small part could be good by chance. So all is read, and the message stays
+      days_pass 8; timeout 180 $BB run </dev/null || fail "the backup counts as failed: run ended with $?"
+      says_failed || fail "the damage is still there, and is not told any more"
+      return 0
+    fi
   done
   fail "nearly all data in the bucket is damaged, and nothing tells it"
 }
@@ -169,6 +175,8 @@ test_a_run_cut_off_while_it_sends_does_not_stop_the_next_one() {
   left_as "$before" 1 0 0
   ! says_failed || fail "the cleanup of the next run failed"
   [[ -z $(locks) ]] || fail "the lock of the run that was cut off is still there"
+  ! mountpoint -q /run/bazzite-backup/home || fail "the homes are still mounted from the run that was cut off"
+  all_come_back
 }
 # Old backups in the repository that is there, and a rule that keeps none of them
 old_ones_that_must_go() { more_old_ones; printf 'KEEP_DAILY=1\nKEEP_WEEKLY=0\nKEEP_MONTHLY=0\n' >> /etc/bazzite-backup/config; }
@@ -182,7 +190,7 @@ test_a_run_cut_off_while_it_cleans_up_does_not_stop_the_next_one() {
   quiet $BB run
   [[ $($BB restic dump latest /run/bazzite-backup/home/alice/letter.txt) == "dear aunt" ]] || fail "the next backup does not hold the letter as it is now"
   ! says_failed || fail "the cleanup of the next run failed"
-  quiet $BB restic check
+  all_come_back
 }
 
 test_a_run_leaves_the_lock_of_a_backup_that_is_going_on() {

@@ -127,3 +127,21 @@ two_years() {
   store purge :s3:laptop/laptop   # in place of the empty one of set_up, whose key opens only that one
   store copy "$here/repo" :s3:laptop/laptop
 }
+
+# Every backup that is left comes back whole, and all data in the bucket is good
+all_come_back() {
+  rm -rf /tmp/back; mkdir /tmp/back
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  ids | xargs -r -P 6 -n 1 bash -c 'bazzite-backup restic restore "$1" --target "/tmp/back/$1" >/dev/null 2>"/tmp/back/$1.err"' _ ||
+    fail "a backup could not be restored: $(cat /tmp/back/*.err | head -n 5)"
+  local id n=0
+  for id in $(ids); do
+    if [[ -e /tmp/back/$id/Documents/tax.ods ]]; then holds "/tmp/back/$id/Documents/tax.ods" 2025
+    elif [[ -d /tmp/back/$id/run ]]; then [[ $(<"/tmp/back/$id/run/bazzite-backup/home/alice/letter.txt") == dear* ]] || fail "the letter in the backup $id is not as it was"
+    else [[ -f /tmp/back/$id/etc/hostname ]] || fail "nothing came back from the backup $id"; fi
+    n=$((n+1))
+  done
+  (( n > 0 )) || fail "there is no backup to restore"
+  quiet $BB restic check --read-data
+  rm -rf /tmp/back; echo "restored and compared: $n backups"
+}
