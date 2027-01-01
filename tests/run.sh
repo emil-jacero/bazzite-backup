@@ -1,0 +1,44 @@
+#!/usr/bin/bash
+# Runs the tests: tests/run.sh [part of a test's name]
+# All of it happens in containers that are thrown away: a RustFS, and a made-up laptop. Their network has no way out, and nothing
+# of this computer is changed. ENGINE=docker takes docker instead of podman.
+set -euo pipefail
+ENGINE=${ENGINE:-podman}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+N=bazzite-backup-test-$$
+IMAGE=localhost/bazzite-backup-test
+STORE_IMAGE=docker.io/rustfs/rustfs:1.1.0
+
+down() {
+  "$ENGINE" rm -f -v "$N-laptop" "$N-store" >/dev/null 2>&1 || true
+  "$ENGINE" network rm "$N" >/dev/null 2>&1 || true
+}
+trap down EXIT
+
+"$ENGINE" build -q -t "$IMAGE" -f "$HERE/Containerfile" "$HERE" >/dev/null
+"$ENGINE" network create --internal "$N" >/dev/null
+"$ENGINE" run -d --name "$N-store" --network "$N" --network-alias store \
+  -e RUSTFS_ACCESS_KEY=admin -e RUSTFS_SECRET_KEY=throwaway-admin -e RUSTFS_CHECK_UPDATE=false "$STORE_IMAGE" >/dev/null
+
+# Two buckets, each with a key of its own that opens no other. The key has the name of the bucket.
+"$ENGINE" exec -i "$N-store" sh -s >/dev/null <<'X'
+set -e
+export RC_CONFIG_DIR=/tmp/rc
+i=0; until curl -s -o /dev/null http://127.0.0.1:9000/; do i=$((i+1)); [ $i -lt 60 ] || exit 1; sleep 1; done; sleep 2
+rc alias set store http://127.0.0.1:9000 admin throwaway-admin
+for b in laptop second; do
+cat > /tmp/$b.json <<P
+{"Version":"2012-10-17","Statement":[
+ {"Effect":"Allow","Resource":["arn:aws:s3:::$b"],"Action":["s3:ListBucket","s3:GetBucketLocation","s3:ListBucketMultipartUploads"]},
+ {"Effect":"Allow","Resource":["arn:aws:s3:::$b/*"],"Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"]}]}
+P
+rc bucket create store/$b
+rc admin policy create store $b /tmp/$b.json
+rc admin user add store $b throwaway-key-of-$b
+rc admin policy attach store $b --user $b
+done
+X
+
+# SYS_ADMIN: the script mounts the homes read-only before it reads them
+"$ENGINE" run --rm --name "$N-laptop" --hostname laptop --network "$N" --cap-add SYS_ADMIN --security-opt label=disable \
+  -v "$HERE/..:/src:ro" "$IMAGE" /src/tests/inside.sh "$@"

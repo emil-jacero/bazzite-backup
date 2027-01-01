@@ -229,6 +229,15 @@ cmd_run() {
   fi
 }
 
+# ------------------------------------------------------- history, restore ----
+cmd_history() { # [path]
+  die "history does nothing yet"
+}
+
+cmd_restore() { # <path> [--from <backup>]
+  die "restore does nothing yet"
+}
+
 # ------------------------------------------------------------- reachable ----
 cmd_reachable() {
   load_config
@@ -302,6 +311,7 @@ cmd_init() {
       --s3-bucket)      S3_BUCKET=$2; shift ;;
       --s3-key)         S3_KEY=$2; shift ;;
       --s3-secret)      S3_SECRET=$2; shift ;;
+      --s3-secret-file) shift ;; # not read yet
       --s3-region)      S3_REGION=$2; shift ;;
       --repo-name)      REPO_NAME=$2; shift ;;
       --repo-password)  REPO_PASSWORD=$2; shift ;;
@@ -464,6 +474,8 @@ CFG
 case ${1:-} in
   init)      shift; cmd_init "$@" ;;
   run)       cmd_run ;;
+  history)   shift; cmd_history "$@" ;;
+  restore)   shift; cmd_restore "$@" ;;
   restic)    shift; need_root restic; load_config; exec restic "$@" ;;
   status)    cmd_status ;;
   reachable) cmd_reachable ;;
