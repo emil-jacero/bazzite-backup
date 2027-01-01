@@ -41,6 +41,20 @@ set_up() {
   quiet $BB restic init
 }
 
+# A laptop that version 0.1.0 set up for the restic server, with a password of its own. A copy of it all lies in /tmp/old
+OLD=/etc/bazzite-backup/old-restic-server
+OLD_PASSWORD="an older horse in the barn"
+set_up_old() {
+  printf '%s\n' '# bazzite-backup configuration - see /usr/local/share/bazzite-backup/config.example for every key' BACKEND=rest \
+    RESTIC_REPOSITORY=rest:http://192.0.2.1:30248/alice/laptop HOME_ROOT=/var/home 'BACKUP_USERS="alice"' 'EXTRA_PATHS="/etc /opt"' \
+    SNAPPER_CONFIG=auto PING_URL= NOTIFY_DESKTOP=false > /etc/bazzite-backup/config
+  ( umask 077
+    printf 'RESTIC_REST_USERNAME=alice\nRESTIC_REST_PASSWORD=%s\n' "${1:-login-of-the-old-server}" > /etc/bazzite-backup/secrets
+    echo "$OLD_PASSWORD" > /etc/bazzite-backup/repo-password )
+  chmod 0644 /etc/bazzite-backup/config
+  rm -rf /tmp/old; mkdir /tmp/old; cp -p /etc/bazzite-backup/{config,secrets,repo-password} /tmp/old/
+}
+
 # init with the values of a bucket, and no question. More options can follow
 init_s3() { # bucket
   local b=$1; shift

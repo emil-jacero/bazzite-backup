@@ -19,3 +19,9 @@ test_run_fails_aloud_when_the_password_is_wrong() {
   if timeout 180 $BB run </dev/null; then fail "run says that all is well"; fi
   [[ ! -e /var/lib/bazzite-backup/last-success ]] || fail "a success was noted"
 }
+
+test_a_timed_run_goes_on_when_the_check_of_the_store_is_switched_off() {
+  set_up; timer_on; echo REACHABILITY_URL=skip >> /etc/bazzite-backup/config   # as config.example says it
+  systemctl start bazzite-backup.service || true
+  [[ -s /var/lib/bazzite-backup/last-success ]] || fail "no backup was made: $(systemctl show bazzite-backup.service -p Result)"
+}
