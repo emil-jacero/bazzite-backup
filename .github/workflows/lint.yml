@@ -12,4 +12,4 @@ jobs:
         run: |
           sudo install -m 0755 bin/bazzite-backup /usr/local/bin/bazzite-backup
           sudo cp systemd/* /etc/systemd/system/
-          systemd-analyze verify /etc/systemd/system/bazzite-backup.service /etc/systemd/system/bazzite-backup.timer /etc/systemd/system/bazzite-backup-notify.service
+          systemd-analyze verify /etc/systemd/system/bazzite-backup.service /etc/systemd/system/bazzite-backup.timer /etc/systemd/system/bazzite-backup-notify.service /etc/systemd/system/bazzite-backup-look.service /etc/systemd/system/bazzite-backup-look.timer

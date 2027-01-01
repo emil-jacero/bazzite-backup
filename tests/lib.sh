@@ -14,9 +14,16 @@ store() {
     rclone --config /dev/null --s3-provider Other --s3-endpoint "$STORE" --s3-no-check-bucket --log-level ERROR "$@"
 }
 
-# A laptop that was never set up, two homes with nothing of ours, two empty buckets
+# A laptop where install.sh has just run and nothing was set up, two homes with nothing of ours, two empty buckets
 reset() {
   local b
+  pkill -9 -x restic || true
+  while read -r b; do umount -l "$b"; done < <(opened)
+  systemctl disable --now bazzite-backup.timer bazzite-backup-look.timer >/dev/null 2>&1 || true
+  systemctl stop bazzite-backup.service >/dev/null 2>&1 || true
+  rm -rf /etc/systemd/system/bazzite-backup* /var/lib/systemd/timers/stamp-bazzite-backup* /usr/local/bin/{backup,made-up-editor}
+  quiet /src/install.sh
+  systemctl reset-failed
   while mountpoint -q /run/bazzite-backup/home; do umount /run/bazzite-backup/home; done   # a run that was killed leaves it
   rm -rf /etc/bazzite-backup/{config,secrets,repo-password,old-restic-server} /var/lib/bazzite-backup /var/cache/bazzite-backup /etc/made-up*
   find /var/home/alice /var/home/bob -mindepth 1 -delete
@@ -40,6 +47,9 @@ init_s3() { # bucket
   BB_S3_SECRET=throwaway-key-of-$b BB_REPO_PASSWORD=$REPO_PASSWORD \
     timeout 120 $BB init --yes --s3-endpoint "$STORE" --s3-bucket "$b" --s3-key "$b" "$@" </dev/null
 }
+
+# The folders in which backups are shown just now
+opened() { awk '$1 ~ /^restic/ && $3 ~ /^fuse/ {print $2}' /proc/mounts; }
 
 # Says nothing when it goes well, and all when it does not
 quiet() { local out; out=$(timeout 180 "$@" </dev/null 2>&1) || fail "'$*' ended with $?: $out"; }
@@ -85,6 +95,30 @@ at_the_desktop() {
   for _ in $(seq 50); do [[ ! -S /run/user/1001/bus ]] || break; sleep 0.1; done
   trap 'kill "$BUS" 2>/dev/null || true' EXIT
 }
+
+# Opens the settings as a person does, at a terminal with an editor, and changes some lines: KEY=value sets it, KEY alone takes it out.
+# The answer to whatever it asks is no. WHO=alice does it as alice
+settings_to() { # changes
+  cat > /usr/local/bin/made-up-editor <<'X'
+#!/usr/bin/bash
+f=${!#}; touch /tmp/edited
+while IFS= read -r line; do
+  [[ -n $line ]] || continue
+  sed -i -E "/^#? ?${line%%=*}=/d" "$f"
+  [[ $line != *=* ]] || printf '%s\n' "$line" >> "$f"
+done < /tmp/changes
+X
+  chmod 0755 /usr/local/bin/made-up-editor; rm -f /tmp/edited; printf '%s\n' "$@" > /tmp/changes
+  answer no runuser -u "${WHO:-root}" -- env EDITOR=made-up-editor VISUAL=made-up-editor $BB settings
+}
+
+timer_on() { quiet systemctl enable --now bazzite-backup.timer; }
+# What systemd itself says about the timer: all its times, and the next run
+times() { systemctl show bazzite-backup.timer -p TimersCalendar --value | sed -n 's/.*OnCalendar=\(.*\) ; next_elapse.*/\1/p'; }
+next_run() { systemctl show bazzite-backup.timer -p NextElapseUSecRealtime --value; }
+
+# The store cannot be reached any more, as away from home
+store_away() { sed -i 's#store:9000#store:9#' /etc/bazzite-backup/config; }
 
 # The one file or folder that restore put beside the original
 restored() { # folder, name before the date, ending
@@ -144,4 +178,27 @@ all_come_back() {
   (( n > 0 )) || fail "there is no backup to restore"
   quiet $BB restic check --read-data
   rm -rf /tmp/back; echo "restored and compared: $n backups"
+}
+
+of_host() { $BB restic snapshots --host "$1" --json | jq -r 'sort_by(.time)[] | "\(.short_id) \(.time)"'; }
+
+# Reads "id time", the oldest first, and gives the ids that the numbers keep: the last backup of each of the newest days, weeks and months
+kept_by() { # daily weekly monthly
+  local id time d w m; local -A days=() weeks=() months=()
+  tac | while read -r id time; do
+    d=${time:0:10}; w=$(date -d "$d" +%G-%V); m=${time:0:7}; local keep=""
+    if [[ -z ${days[$d]:-} ]] && (( ${#days[@]} < $1 )); then days[$d]=1; keep=1; fi
+    if [[ -z ${weeks[$w]:-} ]] && (( ${#weeks[@]} < $2 )); then weeks[$w]=1; keep=1; fi
+    if [[ -z ${months[$m]:-} ]] && (( ${#months[@]} < $3 )); then months[$m]=1; keep=1; fi
+    [[ -z $keep ]] || echo "$id"
+  done | sort
+}
+
+# After a run: of the backups from before it and the new one, those are left that the numbers keep, and no other
+left_as() { # backups from before the run, then daily weekly monthly
+  local before=$1 after new; shift
+  after=$(of_host laptop); new=$(grep -vxFf <(echo "$before") <<<"$after") || fail "the run made no backup"
+  (( $(wc -l <<<"$new") == 1 )) || fail "one new backup was expected: $new"
+  diff <(printf '%s\n%s\n' "$before" "$new" | kept_by "$@") <(cut -d' ' -f1 <<<"$after" | sort) >/tmp/differs ||
+    fail "$(wc -l <<<"$before") backups and a new one, and now $(wc -l <<<"$after"). Kept wrongly (>) or gone wrongly (<): $(grep '^[<>]' /tmp/differs | head -n 5 | tr '\n' ' ')"
 }

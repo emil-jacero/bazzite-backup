@@ -1,29 +1,7 @@
 # shellcheck shell=bash disable=SC2086,SC2154
 # The cleanup after a good backup: what stays, how often, and what happens when it fails or is cut off
 
-of_host() { $BB restic snapshots --host "$1" --json | jq -r 'sort_by(.time)[] | "\(.short_id) \(.time)"'; }
 room() { store size --json ":s3:laptop/laptop" | jq .bytes; }
-
-# Reads "id time", the oldest first, and gives the ids that the numbers keep: the last backup of each of the newest days, weeks and months
-kept_by() { # daily weekly monthly
-  local id time d w m; local -A days=() weeks=() months=()
-  tac | while read -r id time; do
-    d=${time:0:10}; w=$(date -d "$d" +%G-%V); m=${time:0:7}; local keep=""
-    if [[ -z ${days[$d]:-} ]] && (( ${#days[@]} < $1 )); then days[$d]=1; keep=1; fi
-    if [[ -z ${weeks[$w]:-} ]] && (( ${#weeks[@]} < $2 )); then weeks[$w]=1; keep=1; fi
-    if [[ -z ${months[$m]:-} ]] && (( ${#months[@]} < $3 )); then months[$m]=1; keep=1; fi
-    [[ -z $keep ]] || echo "$id"
-  done | sort
-}
-
-# After a run: of the backups from before it and the new one, those are left that the numbers keep, and no other
-left_as() { # backups from before the run, then daily weekly monthly
-  local before=$1 after new; shift
-  after=$(of_host laptop); new=$(grep -vxFf <(echo "$before") <<<"$after") || fail "the run made no backup"
-  (( $(wc -l <<<"$new") == 1 )) || fail "one new backup was expected: $new"
-  diff <(printf '%s\n%s\n' "$before" "$new" | kept_by "$@") <(cut -d' ' -f1 <<<"$after" | sort) >/tmp/differs ||
-    fail "$(wc -l <<<"$before") backups and a new one, and now $(wc -l <<<"$after"). Kept wrongly (>) or gone wrongly (<): $(grep '^[<>]' /tmp/differs | head -n 5 | tr '\n' ' ')"
-}
 
 none_gone() { # backups from before, and why
   local gone; gone=$(comm -23 <(sort <<<"$1") <($BB restic snapshots --json | jq -r '.[] | "\(.short_id) \(.time)"' | sort))

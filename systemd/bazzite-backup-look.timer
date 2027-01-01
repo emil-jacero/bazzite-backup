@@ -1,0 +1,10 @@
+[Unit]
+Description=bazzite-backup: daily look at the age of the last backup
+Documentation=https://github.com/emil-jacero/bazzite-backup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

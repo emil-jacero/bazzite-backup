@@ -1,9 +1,9 @@
 #!/usr/bin/bash
 # Runs the tests: tests/run.sh [part of a test's name]
 # All of it happens in containers that are thrown away: a RustFS, and a made-up laptop. Their network has no way out, and nothing
-# of this computer is changed. ENGINE=docker takes docker instead of podman.
+# of this computer is changed. It needs podman, because the made-up laptop has a systemd of its own.
 set -euo pipefail
-ENGINE=${ENGINE:-podman}
+ENGINE=podman
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 N=bazzite-backup-test-$$
 IMAGE=localhost/bazzite-backup-test
@@ -44,6 +44,7 @@ rc admin policy attach store $b --user $b
 done
 X
 
-# SYS_ADMIN: the script mounts the homes read-only before it reads them
-"$ENGINE" run --rm --name "$N-laptop" --hostname laptop --network "$N" --cap-add SYS_ADMIN --security-opt label=disable \
-  -v "$HERE/..:/src:ro" "$IMAGE" /src/tests/inside.sh "$@"
+# SYS_ADMIN: the script mounts the homes read-only before it reads them. /dev/fuse: open shows the backups as folders
+"$ENGINE" run -d --name "$N-laptop" --hostname laptop --network "$N" --cap-add SYS_ADMIN --device /dev/fuse --security-opt label=disable \
+  --systemd=always -v "$HERE/..:/src:ro" "$IMAGE" >/dev/null
+"$ENGINE" exec "$N-laptop" /src/tests/inside.sh "$@"

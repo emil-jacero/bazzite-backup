@@ -30,10 +30,13 @@ usage: $NAME <command> [options]
                      bring a file or folder back beside the original, from the
                      newest backup that holds it, or from the named one
   delete <backup>    show a backup, ask, and delete it
+  open               show all backups as folders, until Ctrl-C
+  settings           open the settings file, check it, and apply the schedule
   restic <args...>   run restic against the configured repository
   status             timer, last result, latest snapshots
   reachable          exit 0 if the backend answers (used by ExecCondition)
   notify             failure hook (used by OnFailure)
+  look               look at the age of the last success (used by a daily timer)
   version
 
 init options (anything missing is prompted for unless --yes is given):
@@ -421,6 +424,15 @@ cmd_delete() { # <backup>
   echo "deleted. Its room is freed by the next weekly cleanup"
 }
 
+# ------------------------------------------------------- open, settings ----
+cmd_open() {
+  die "open does nothing yet"
+}
+
+cmd_settings() {
+  die "settings does nothing yet"
+}
+
 # ------------------------------------------------------------- reachable ----
 cmd_reachable() {
   load_config
@@ -436,6 +448,11 @@ cmd_notify() {
   date -Is > "$STATE/last-failure"
   ping_url fail
   tell_desktop "Backup failed on $(uname -n)" "Run: journalctl -u $NAME"
+}
+
+# the daily look at the age of the last success
+cmd_look() {
+  need_root look
 }
 
 # a notice for everybody who is logged in at a desktop. That it cannot be shown is no failure
@@ -672,10 +689,13 @@ case ${1:-} in
   history)   become_root "$@"; shift; cmd_history "$@" ;;
   restore)   become_root "$@"; shift; cmd_restore "$@" ;;
   delete)    become_root "$@"; shift; cmd_delete "$@" ;;
+  open)      become_root "$@"; cmd_open ;;
+  settings)  become_root "$@"; cmd_settings ;;
   restic)    become_root "$@"; shift; load_config; exec restic "$@" ;;
   status)    become_root "$@"; cmd_status ;;
   reachable) cmd_reachable ;;
   notify)    cmd_notify ;;
+  look)      cmd_look ;;
   version)   echo "$NAME $VERSION" ;;
   -h|--help|help|"") usage ;;
   *) die "unknown command: $1 (try --help)" ;;
