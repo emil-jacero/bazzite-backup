@@ -115,3 +115,13 @@ test_restore_asks_for_root_by_itself_and_lets_nobody_else_in() {
   local f; f=$(restored $A letter .txt); holds "$f" "dear bank"
   [[ $(stat -c '%U %a' "$f") == "alice 600" ]] || fail "it is $(stat -c '%U %a' "$f"), and was alice 600"
 }
+
+test_restore_keeps_the_ending_of_a_name_at_the_end() {
+  set_up
+  put $A/.bashrc "alias"; put $A/photos.tar.gz "packed"; put $A/README "read me"; back_up
+  quiet $BB restore $A/.bashrc; quiet $BB restore $A/photos.tar.gz; quiet $BB restore $A/README
+  local day; day=$($BB restic snapshots --json | jq -r '.[-1].time[0:10]')
+  holds "$A/.bashrc.restored-$day" alias; holds "$A/photos.restored-$day.tar.gz" packed; holds "$A/README.restored-$day" "read me"
+  # nothing of the work in between stays behind
+  [[ -z $(find $A -name '.bazzite-backup-restore*') ]] || fail "a working folder was left behind"
+}

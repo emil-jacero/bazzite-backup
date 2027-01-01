@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # bazzite-backup - restic backups of user homes on Fedora Atomic / Bazzite.
 # Snapshots the home subvolume with snapper, bind-mounts it read-only at a
-# stable path, and backs it up (plus extra paths) to a restic REST server or S3.
+# stable path, and backs it up (plus extra paths) to an S3 bucket.
 # https://github.com/emil-jacero/bazzite-backup
 set -euo pipefail
 
@@ -25,6 +25,10 @@ usage: $NAME <command> [options]
 
   init [options]     configure, initialise the repository, enable the timer
   run                perform a backup now (what the timer runs)
+  history [path]     list the backups, or those that hold this file or folder
+  restore <path> [--from <backup>]
+                     bring a file or folder back beside the original, from the
+                     newest backup that holds it, or from the named one
   restic <args...>   run restic against the configured repository
   status             timer, last result, latest snapshots
   reachable          exit 0 if the backend answers (used by ExecCondition)
@@ -32,12 +36,11 @@ usage: $NAME <command> [options]
   version
 
 init options (anything missing is prompted for unless --yes is given):
-  --backend rest|s3          which backend to configure
-  --repo URL                 full restic repository URL (overrides the builders below)
-  --rest-url URL             REST server base URL, e.g. http://10.0.0.2:30248
-  --rest-user U --rest-pass P
-  --s3-endpoint URL --s3-bucket B --s3-key K --s3-secret S [--s3-region R]
-  --repo-name NAME           path under the user/bucket, default: hostname
+  --s3-endpoint URL          e.g. https://s3.example.com
+  --s3-bucket B --s3-key K [--s3-region R]
+  --s3-secret-file F         file that holds the secret key
+  --repo-name NAME           path in the bucket, default: hostname
+  --repo URL                 full restic repository URL, in place of the above
   --repo-password P          repository password (or --repo-password-file F)
   --users "a b"              users to back up, default: auto (all homes)
   --extra-paths "/etc ..."   extra roots, default: /etc
@@ -46,14 +49,18 @@ init options (anything missing is prompted for unless --yes is given):
   --yes                      non-interactive: fail instead of prompting
   --run-now                  run the first backup after init
 
-Secrets can also come from the environment: BB_REST_PASSWORD, BB_S3_SECRET,
-BB_REPO_PASSWORD.
+Secrets can also come from the environment: BB_S3_SECRET, BB_REPO_PASSWORD.
 USAGE
 }
 
 log()  { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
 die()  { echo "error: $*" >&2; exit 1; }
 need_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo $NAME $*"; }
+# The settings are readable by root only, so a command that a person types asks for the sudo password by itself
+become_root() {
+  [[ $EUID -ne 0 ]] || return 0
+  exec sudo ${BB_S3_SECRET:+--preserve-env=BB_S3_SECRET} ${BB_REPO_PASSWORD:+--preserve-env=BB_REPO_PASSWORD} -- "$(realpath "$0")" "$@"
+}
 
 # ---------------------------------------------------------------- config ----
 load_config() {
@@ -81,11 +88,10 @@ load_config() {
   [[ -n $REACHABILITY_URL ]] || REACHABILITY_URL=$(derive_reach_url "$RESTIC_REPOSITORY")
 }
 
-# scheme://host[:port]/ of a rest: or s3: repository URL; empty for others
+# scheme://host[:port]/ of an s3: repository URL; empty for others
 derive_reach_url() {
   local u
   case $1 in
-    rest:*) u=${1#rest:} ;;
     s3:*)   u=${1#s3:}; [[ $u == *://* ]] || u="https://$u" ;;
     *)      return 0 ;;
   esac
@@ -230,12 +236,117 @@ cmd_run() {
 }
 
 # ------------------------------------------------------- history, restore ----
+# the path as it is on the disk: whole, and with /home/u as /var/home/u
+real_path() {
+  local p; p=$(realpath -ms -- "$1")
+  if [[ $p == /home || $p == /home/* ]] && [[ $(realpath -m /home) == "$HOME_ROOT" ]]; then p=$HOME_ROOT${p#/home}; fi
+  printf '%s' "$p"
+}
+# the path that it has in the backup, where the homes come from the bind mount
+stored_path() {
+  case $1 in
+    "$HOME_ROOT"|"$HOME_ROOT"/*) printf '%s' "$BIND${1#"$HOME_ROOT"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# reads ids, and prints one line of JSON for each backup that holds the stored path $1.
+# `restic ls` takes the path as it stands, while `restic find` would read a pattern in it.
+who_holds() {
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  STORED=$1 xargs -r -P 6 -n 1 bash -c 'set -o pipefail
+    restic ls --no-lock --json "$1" "$STORED" |
+      jq -c --arg id "$1" "select(.path? == env.STORED) | {id: \$id, type, size, mtime}"' _
+}
+
 cmd_history() { # [path]
-  die "history does nothing yet"
+  load_config
+  (( $# <= 1 )) || die "history takes one path. Put a path with spaces in quotes"
+  local snaps; snaps=$(restic snapshots --no-lock --json) || die "the backups cannot be read"
+  if (( $# == 0 )); then
+    jq -r '"BACKUP    MADE              NEW FILES  CHANGED  ADDED",
+      (sort_by(.time)[] | [.short_id, (.time[0:16] | sub("T"; " ")), (.summary.files_new // "?"), (.summary.files_changed // "?"),
+        (((.summary.data_added_packed // 0) / 1048576 * 10 | round / 10 | tostring) + " MiB")] | @tsv)' <<<"$snaps" |
+      while IFS=$'\t' read -r id made new changed added; do
+        if [[ -z $made ]]; then echo "$id"; else printf '%-9s %-17s %9s %8s  %s\n' "$id" "$made" "$new" "$changed" "$added"; fi
+      done
+    return 0
+  fi
+  local path hits; path=$(real_path "$1")
+  hits=$(jq -r '.[].short_id' <<<"$snaps" | who_holds "$(stored_path "$path")") || die "not every backup could be read"
+  [[ -n $hits ]] || die "no backup holds $path"
+  echo "$path"
+  echo "BACKUP    MADE              LAST CHANGED      BYTES"
+  jq -rn --argjson snaps "$snaps" --slurpfile hits <(printf '%s' "$hits") '
+    ($hits | map({key: .id, value: .}) | from_entries) as $h | $snaps | sort_by(.time)[] | select($h[.short_id]) |
+    "\(.short_id)  \(.time[0:16] | sub("T"; " "))  \($h[.short_id].mtime[0:16] | sub("T"; " "))  \($h[.short_id].size // "folder")"'
+}
+
+# name.restored-<date of the backup>.ending, with a number behind the date when that is taken
+free_name() { # folder, name, date, file|dir
+  local stem=$2 end="" n=1 to
+  if [[ $4 == file && $2 == ?*.* ]]; then
+    end=.${2##*.}; stem=${2%.*}
+    [[ $stem != ?*.tar ]] || { stem=${stem%.tar}; end=.tar$end; }
+  fi
+  to=$stem.restored-$3$end
+  while [[ -e $1/$to || -L $1/$to ]]; do n=$((n+1)); to=$stem.restored-$3-$n$end; done
+  printf '%s' "$to"
 }
 
 cmd_restore() { # <path> [--from <backup>]
-  die "restore does nothing yet"
+  local want="" from=""
+  while (( $# )); do
+    case $1 in
+      --from) [[ -n ${2:-} ]] || die "--from needs a backup, see: $NAME history"; from=$2; shift ;;
+      --) ;;
+      -*) die "unknown option: $1 (a path that begins with - is written as ./-name)" ;;
+      *)  [[ -z $want ]] || die "restore takes one path. Put a path with spaces in quotes"; want=$1 ;;
+    esac
+    shift
+  done
+  [[ -n $want ]] || die "which file or folder? $NAME restore <path> [--from <backup>]"
+  load_config
+  local path stored snaps id hit
+  path=$(real_path "$want"); stored=$(stored_path "$path")
+  [[ $path != / ]] || die "restore takes a file or a folder, and not the whole disk"
+  snaps=$(restic snapshots --no-lock --json) || die "the backups cannot be read"
+  if [[ -n $from ]]; then
+    id=$(jq -r --arg f "$from" 'sort_by(.time) | if $f == "latest" then .[-1:] else map(select(.id | startswith($f))) end | .[].short_id' <<<"$snaps")
+    [[ -n $id && $id != *$'\n'* ]] || die "there is no single backup $from, see: $NAME history"
+    hit=$(who_holds "$stored" <<<"$id") || die "the backup $from cannot be read"
+    [[ -n $hit ]] || die "the backup $from does not hold $path"
+  else
+    # mostly the newest one holds it. Only else all of them are asked
+    id=$(jq -r 'sort_by(.time) | .[-1:][].short_id' <<<"$snaps")
+    hit=$(who_holds "$stored" <<<"$id") || die "the newest backup cannot be read"
+    if [[ -z $hit ]]; then
+      hit=$(jq -r '.[].short_id' <<<"$snaps" | who_holds "$stored") || die "not every backup could be read"
+      [[ -n $hit ]] || die "no backup holds $path"
+      id=$(jq -rn --argjson snaps "$snaps" --slurpfile hits <(printf '%s' "$hit") '$snaps | sort_by(.time) | map(select(.short_id | IN($hits[].id)))[-1].short_id')
+      hit=$(jq -c --arg id "$id" 'select(.id == $id)' <<<"$hit")
+    fi
+  fi
+  local day kind; day=$(jq -r --arg id "$id" '.[] | select(.short_id == $id).time[0:10]' <<<"$snaps"); kind=$(jq -r .type <<<"$hit")
+
+  # It is unpacked in a folder of its own on the same disk, and then moved: so nothing half done ever has its name,
+  # and nothing that exists is written over. Folders above it that are gone come back with their owner and rights.
+  local base rel top name
+  base=$(dirname -- "$path"); while [[ ! -d $base ]]; do base=$(dirname -- "$base"); done
+  rel=${path#"${base%/}"/}; top=${rel%%/*}
+  STAGE=$(mktemp -d -- "${base%/}/.$NAME-restore.XXXXXX")
+  trap 'rm -rf -- "$STAGE"' EXIT
+  local pattern; pattern=$(printf '%s' "$rel" | sed 's/[][*?\\]/\\&/g')   # --include reads a pattern, and the name is none
+  restic restore "$id:$(stored_path "$base")" --target "$STAGE" --include "/$pattern" >&2 || die "restic could not restore $path"
+  [[ -e $STAGE/$rel || -L $STAGE/$rel ]] || die "restic did not bring $path back"
+  name=$(free_name "$(dirname -- "$path")" "$(basename -- "$path")" "$day" "$kind")
+  if [[ $top == "$rel" ]]; then
+    mv --update=none-fail -T -- "$STAGE/$rel" "${base%/}/$name"
+  else
+    mv -T -- "$STAGE/$rel" "$STAGE/$(dirname -- "$rel")/$name"
+    mv --update=none-fail -T -- "$STAGE/$top" "${base%/}/$top"
+  fi
+  echo "restored from backup $id of $day: $(dirname -- "$path")/$name"
 }
 
 # ------------------------------------------------------------- reachable ----
@@ -294,100 +405,90 @@ ask() { # var prompt [default] [secret]
   printf -v "$var" '%s' "$val"
 }
 
+# a value of the settings or the secrets that are there already
+old_value() { # file, key
+  [[ -r $1 ]] || return 0
+  # shellcheck disable=SC1090
+  ( unset "$2"; set +eu; source "$1" >/dev/null 2>&1; printf '%s' "${!2:-}" )
+}
+
+# Asks the store itself whether the key opens the bucket. restic tries a refused key again for many minutes, and says nothing meanwhile
+try_key() { # endpoint, bucket, key, secret, region
+  local code user="$3:$4"
+  user=${user//\\/\\\\}; user=${user//\"/\\\"}
+  code=$(printf 'user = "%s"\n' "$user" | curl -s -o /dev/null -w '%{http_code}' --max-time 20 -K - \
+    --aws-sigv4 "aws:amz:${5:-us-east-1}:s3" "$1/$2?list-type=2&max-keys=1") || die "$1 does not answer"
+  case $code in
+    200) ;;
+    403) die "the store refuses this key or secret for the bucket $2. A key that was made only now can need up to five minutes" ;;
+    404) die "the store has no bucket $2" ;;
+    *)   die "the store answered $code when asked for the bucket $2" ;;
+  esac
+}
+
 cmd_init() {
   need_root init
-  local BACKEND="" REPO="" REST_URL="" REST_USER="" REST_PASS="${BB_REST_PASSWORD:-}"
-  local S3_ENDPOINT="" S3_BUCKET="" S3_KEY="" S3_SECRET="${BB_S3_SECRET:-}" S3_REGION=""
-  local REPO_NAME="" REPO_PASSWORD="${BB_REPO_PASSWORD:-}" REPO_PASSWORD_FILE=""
-  local USERS_OPT="" EXTRA="" PING="" DESKTOP=true YES=false RUN_NOW=false
+  local REPO="" S3_ENDPOINT="" S3_BUCKET="" S3_KEY="" S3_SECRET="${BB_S3_SECRET:-}" S3_REGION=""
+  local REPO_NAME="" REPO_PASSWORD="${BB_REPO_PASSWORD:-}" REPO_PASSWORD_FILE="" S3_SECRET_FILE=""
+  local USERS_OPT="" EXTRA="" PING="" DESKTOP="" YES=false RUN_NOW=false
   while (( $# )); do
     case $1 in
-      --backend)        BACKEND=$2; shift ;;
-      --repo)           REPO=$2; shift ;;
-      --rest-url)       REST_URL=$2; shift ;;
-      --rest-user)      REST_USER=$2; shift ;;
-      --rest-pass)      REST_PASS=$2; shift ;;
-      --s3-endpoint)    S3_ENDPOINT=$2; shift ;;
-      --s3-bucket)      S3_BUCKET=$2; shift ;;
-      --s3-key)         S3_KEY=$2; shift ;;
-      --s3-secret)      S3_SECRET=$2; shift ;;
-      --s3-secret-file) shift ;; # not read yet
-      --s3-region)      S3_REGION=$2; shift ;;
-      --repo-name)      REPO_NAME=$2; shift ;;
-      --repo-password)  REPO_PASSWORD=$2; shift ;;
-      --repo-password-file) REPO_PASSWORD_FILE=$2; shift ;;
-      --users)          USERS_OPT=$2; shift ;;
-      --extra-paths)    EXTRA=$2; shift ;;
-      --ping-url)       PING=$2; shift ;;
       --no-desktop-notify) DESKTOP=false ;;
       --yes)            YES=true ;;
       --run-now)        RUN_NOW=true ;;
       -h|--help)        usage; exit 0 ;;
+      --*) (( $# >= 2 )) || die "$1 is unknown, or needs a value"
+        case $1 in
+          --repo)           REPO=$2 ;;
+          --s3-endpoint)    S3_ENDPOINT=$2 ;;
+          --s3-bucket)      S3_BUCKET=$2 ;;
+          --s3-key)         S3_KEY=$2 ;;
+          --s3-secret-file) S3_SECRET_FILE=$2 ;;
+          --s3-region)      S3_REGION=$2 ;;
+          --repo-name)      REPO_NAME=$2 ;;
+          --repo-password)  REPO_PASSWORD=$2 ;;
+          --repo-password-file) REPO_PASSWORD_FILE=$2 ;;
+          --users)          USERS_OPT=$2 ;;
+          --extra-paths)    EXTRA=$2 ;;
+          --ping-url)       PING=$2 ;;
+          *) die "unknown option: $1" ;;
+        esac
+        shift ;;
       *) die "unknown option: $1" ;;
     esac
     shift
   done
-
-  # defaults from an existing config, so re-running init only asks for changes
-  if [[ -r $CONF ]]; then
-    # shellcheck disable=SC1090
-    local prev
-    # shellcheck disable=SC1090
-    prev=$(source "$CONF" 2>/dev/null; printf '%s\n' "${BACKEND:-}" "${RESTIC_REPOSITORY:-}" "${BACKUP_USERS:-}" "${EXTRA_PATHS:-}" "${PING_URL:-}")
-    local pv; mapfile -t pv <<<"$prev"
-    [[ -n $BACKEND ]]   || BACKEND=${pv[0]:-}
-    [[ -n $REPO ]]      || REPO=${pv[1]:-}
-    [[ -n $USERS_OPT ]] || USERS_OPT=${pv[2]:-}
-    [[ -n $EXTRA ]]     || EXTRA=${pv[3]:-}
-    [[ -n $PING ]]      || PING=${pv[4]:-}
-    echo "existing config found at $CONF - values shown as defaults"
-  fi
-  if [[ -r $SECRETS ]]; then
-    # keep existing credentials unless new ones were given
-    local ps
-    # shellcheck disable=SC1090
-    ps=$(source "$SECRETS" 2>/dev/null; printf '%s\n' "${RESTIC_REST_USERNAME:-}" "${RESTIC_REST_PASSWORD:-}" "${AWS_ACCESS_KEY_ID:-}" "${AWS_SECRET_ACCESS_KEY:-}" "${AWS_DEFAULT_REGION:-}")
-    local sv; mapfile -t sv <<<"$ps"
-    [[ -n $REST_USER ]]   || REST_USER=${sv[0]:-}
-    [[ -n $REST_PASS ]]   || REST_PASS=${sv[1]:-}
-    [[ -n $S3_KEY ]]      || S3_KEY=${sv[2]:-}
-    [[ -n $S3_SECRET ]]   || S3_SECRET=${sv[3]:-}
-    [[ -n $S3_REGION ]]   || S3_REGION=${sv[4]:-}
-  fi
-
   [[ $YES == true || -t 0 ]] || die "stdin is not a terminal; use --yes with options"
-  [[ -n $BACKEND ]] || { echo "backend: rest = restic REST server, s3 = S3-compatible object storage"; ask BACKEND "backend (rest/s3)" rest; }
-  [[ $BACKEND == rest || $BACKEND == s3 ]] || die "backend must be rest or s3"
-  ask REPO_NAME "repository name (path under your user/bucket)" "$(uname -n)"
 
-  local secrets_body
-  case $BACKEND in
-    rest)
-      if [[ -z $REPO ]]; then
-        ask REST_URL "REST server base URL (e.g. http://10.0.0.2:30248)"
-        ask REST_USER "REST server username"
-        REPO="rest:${REST_URL%/}/$REST_USER/$REPO_NAME"
-      else
-        ask REST_USER "REST server username"
-      fi
-      ask REST_PASS "REST server password" "" secret
-      secrets_body=$(printf 'RESTIC_REST_USERNAME=%q\nRESTIC_REST_PASSWORD=%q\n' "$REST_USER" "$REST_PASS")
-      ;;
-    s3)
-      if [[ -z $REPO ]]; then
-        ask S3_ENDPOINT "S3 endpoint URL (e.g. https://s3.example.com)"
-        ask S3_BUCKET "bucket"
-        REPO="s3:${S3_ENDPOINT%/}/$S3_BUCKET/$REPO_NAME"
-      fi
-      ask S3_KEY "S3 access key id"
-      ask S3_SECRET "S3 secret access key" "" secret
-      secrets_body=$(printf 'AWS_ACCESS_KEY_ID=%q\nAWS_SECRET_ACCESS_KEY=%q\n' "$S3_KEY" "$S3_SECRET")
-      [[ -n $S3_REGION ]] && secrets_body+=$(printf '\nAWS_DEFAULT_REGION=%q' "$S3_REGION")
-      ;;
-  esac
+  # What is given now wins. What is not comes from the settings that are there, so that a second init only needs the changes
+  local old_repo old_key parts='^s3:(https?://[^/]+)/([^/]+)/(.+)$'
+  old_repo=$(old_value "$CONF" RESTIC_REPOSITORY)
+  [[ $old_repo == s3:* ]] || old_repo=""   # the address of the old restic server is never taken over
+  [[ ! -r $CONF ]] || echo "existing config found at $CONF - what you do not change stays"
+  if [[ -z $REPO && -z $S3_ENDPOINT$S3_BUCKET$REPO_NAME ]]; then REPO=$old_repo; fi
+  if [[ -z $REPO && $old_repo =~ $parts ]]; then
+    S3_ENDPOINT=${S3_ENDPOINT:-${BASH_REMATCH[1]}}; S3_BUCKET=${S3_BUCKET:-${BASH_REMATCH[2]}}; REPO_NAME=${REPO_NAME:-${BASH_REMATCH[3]}}
+  fi
+  if [[ -z $REPO ]]; then
+    ask S3_ENDPOINT "S3 endpoint URL (e.g. https://s3.example.com)"
+    [[ $S3_ENDPOINT == http://* || $S3_ENDPOINT == https://* ]] || die "the endpoint has to begin with https:// or http://"
+    ask S3_BUCKET "bucket"
+    ask REPO_NAME "repository name (path in the bucket)" "$(uname -n)"
+    REPO="s3:${S3_ENDPOINT%/}/$S3_BUCKET/$REPO_NAME"
+  fi
+  [[ $REPO == s3:* ]] || die "the repository has to be an S3 address: s3:https://<endpoint>/<bucket>/<name>"
+
+  old_key=$(old_value "$SECRETS" AWS_ACCESS_KEY_ID)
+  [[ -n $S3_KEY ]] || S3_KEY=$old_key
+  ask S3_KEY "S3 access key id"
+  [[ -z $S3_SECRET_FILE ]] || S3_SECRET=$(<"$S3_SECRET_FILE") || die "cannot read $S3_SECRET_FILE"
+  # the secret of another key would only be refused
+  [[ -n $S3_SECRET || $S3_KEY != "$old_key" ]] || S3_SECRET=$(old_value "$SECRETS" AWS_SECRET_ACCESS_KEY)
+  ask S3_SECRET "S3 secret access key" "" secret
+  [[ -n $S3_REGION ]] || S3_REGION=$(old_value "$SECRETS" AWS_DEFAULT_REGION)
 
   if [[ -n $REPO_PASSWORD_FILE ]]; then
-    REPO_PASSWORD=$(<"$REPO_PASSWORD_FILE")
+    REPO_PASSWORD=$(<"$REPO_PASSWORD_FILE") || die "cannot read $REPO_PASSWORD_FILE"
   elif [[ -z $REPO_PASSWORD && -s $PW_FILE ]]; then
     REPO_PASSWORD=$(<"$PW_FILE")
     echo "keeping existing repository password from $PW_FILE"
@@ -401,26 +502,45 @@ cmd_init() {
   fi
   (( ${#REPO_PASSWORD} >= 12 )) || die "repository password must be at least 12 characters"
 
-  [[ -n $USERS_OPT ]] || USERS_OPT=auto
-  [[ -n $EXTRA ]]     || EXTRA=/etc
+  # ---- try it all before anything is written, so that a wrong value never takes the place of a good one ----
+  if [[ $REPO =~ $parts ]]; then try_key "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$S3_KEY" "$S3_SECRET" "$S3_REGION"; fi
+  local there=0
+  AWS_ACCESS_KEY_ID=$S3_KEY AWS_SECRET_ACCESS_KEY=$S3_SECRET AWS_DEFAULT_REGION=$S3_REGION RESTIC_PASSWORD=$REPO_PASSWORD \
+    RESTIC_PASSWORD_FILE="" restic --no-cache -r "$REPO" cat config >/dev/null 2>&1 || there=$?
+  case $there in
+    0|10) ;;   # 10: there is no repository yet
+    12) die "there are backups at $REPO already, and this password does not open them" ;;
+    *)  die "restic cannot read $REPO (it ended with $there)" ;;
+  esac
+
+  [[ -n $USERS_OPT ]] || USERS_OPT=$(old_value "$CONF" BACKUP_USERS)
+  [[ -n $EXTRA ]]     || EXTRA=$(old_value "$CONF" EXTRA_PATHS)
+  [[ -n $PING ]]      || PING=$(old_value "$CONF" PING_URL)
+  [[ -n $DESKTOP ]]   || DESKTOP=$(old_value "$CONF" NOTIFY_DESKTOP)
+  local key value more=""
+  for key in REACHABILITY_URL PING_KIND BACKUP_TAG; do   # no option sets these, so a change by hand must not get lost
+    value=$(old_value "$CONF" "$key"); [[ -z $value ]] || more+=$(printf '%s=%q' "$key" "$value")$'\n'
+  done
+  [[ $REPO == "$old_repo" ]] || more=$(sed '/^REACHABILITY_URL=/d' <<<"$more")
+  local home_root snapper_config
+  home_root=$(old_value "$CONF" HOME_ROOT); snapper_config=$(old_value "$CONF" SNAPPER_CONFIG)
 
   # ---- write config ----
   install -d -m 0755 "$CONF_DIR"
   install -d -m 0700 "$STATE" "$CACHE"
   umask 077
-  cat > "$CONF" <<CFG
-# $NAME configuration - see $SHARE/config.example for every key
-BACKEND=$BACKEND
-RESTIC_REPOSITORY=$REPO
-HOME_ROOT=/var/home
-BACKUP_USERS="$USERS_OPT"
-EXTRA_PATHS="$EXTRA"
-SNAPPER_CONFIG=auto
-PING_URL=$PING
-NOTIFY_DESKTOP=$DESKTOP
-CFG
-  printf '%s\n' "$secrets_body" > "$SECRETS"
+  {
+    echo "# $NAME configuration - see $SHARE/config.example for every key"
+    printf '%s=%q\n' RESTIC_REPOSITORY "$REPO" HOME_ROOT "${home_root:-/var/home}" BACKUP_USERS "${USERS_OPT:-auto}" \
+      EXTRA_PATHS "${EXTRA:-/etc}" SNAPPER_CONFIG "${snapper_config:-auto}" PING_URL "$PING" NOTIFY_DESKTOP "${DESKTOP:-true}"
+    printf '%s' "$more"
+  } > "$CONF"
+  {
+    printf 'AWS_ACCESS_KEY_ID=%q\nAWS_SECRET_ACCESS_KEY=%q\n' "$S3_KEY" "$S3_SECRET"
+    [[ -z $S3_REGION ]] || printf 'AWS_DEFAULT_REGION=%q\n' "$S3_REGION"
+  } > "$SECRETS"
   printf '%s\n' "$REPO_PASSWORD" > "$PW_FILE"
+  chmod 0600 "$SECRETS" "$PW_FILE"
   umask 022
   chmod 0644 "$CONF"
   [[ -f $EXCLUDES ]] || install -m 0644 "$SHARE/excludes.example" "$EXCLUDES"
@@ -447,10 +567,7 @@ CFG
   fi
 
   # ---- repository ----
-  if [[ -n $REACHABILITY_URL ]]; then
-    curl -s -o /dev/null --max-time 10 "$REACHABILITY_URL" || die "backend not reachable at $REACHABILITY_URL"
-  fi
-  if restic cat config >/dev/null 2>&1; then
+  if (( there == 0 )); then
     log "repository already initialised: $RESTIC_REPOSITORY"
   else
     log "initialising repository $RESTIC_REPOSITORY"
@@ -472,12 +589,12 @@ CFG
 
 # ------------------------------------------------------------------ main ----
 case ${1:-} in
-  init)      shift; cmd_init "$@" ;;
-  run)       cmd_run ;;
-  history)   shift; cmd_history "$@" ;;
-  restore)   shift; cmd_restore "$@" ;;
-  restic)    shift; need_root restic; load_config; exec restic "$@" ;;
-  status)    cmd_status ;;
+  init)      become_root "$@"; shift; cmd_init "$@" ;;
+  run)       become_root "$@"; cmd_run ;;
+  history)   become_root "$@"; shift; cmd_history "$@" ;;
+  restore)   become_root "$@"; shift; cmd_restore "$@" ;;
+  restic)    become_root "$@"; shift; load_config; exec restic "$@" ;;
+  status)    become_root "$@"; cmd_status ;;
   reachable) cmd_reachable ;;
   notify)    cmd_notify ;;
   version)   echo "$NAME $VERSION" ;;
