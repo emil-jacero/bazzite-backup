@@ -1,6 +1,19 @@
 # /etc/bazzite-backup/config - sourced by bash, non-secret settings.
 # Credentials live in /etc/bazzite-backup/secrets (mode 0600).
 
+# When to back up, as a systemd calendar time. It counts after: bazzite-backup settings
+# Without this line it is 00:00 and 12:00. Each run starts up to 30 minutes later.
+SCHEDULE='*-*-* 00,12:00'
+
+# How many old backups stay: the last one of each of so many days, weeks and months.
+# The others are deleted at the weekly cleanup. All three at 0 is refused.
+KEEP_DAILY=14
+KEEP_WEEKLY=8
+KEEP_MONTHLY=12
+
+# A desktop notice comes, once a day, when no backup has succeeded for so many days.
+WARN_AFTER_DAYS=3
+
 # Backend type, informational: rest or s3.
 BACKEND=rest
 

@@ -1,9 +1,10 @@
 [Unit]
-Description=bazzite-backup: daily look at the age of the last backup
+Description=bazzite-backup: hourly look at the age of the last backup
 Documentation=https://github.com/emil-jacero/bazzite-backup
 
 [Timer]
-OnCalendar=daily
+# Hourly, because nobody may be logged in at a fixed hour. A notice comes at most once a day
+OnCalendar=hourly
 Persistent=true
 
 [Install]

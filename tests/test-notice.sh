@@ -47,3 +47,11 @@ test_a_single_skipped_run_is_silent() {
   sleep 1; silent "the store could not be reached once"
   [[ ! -e /var/lib/bazzite-backup/last-failure && $(</var/lib/bazzite-backup/last-success) == "$before" ]] || fail "the skipped run was noted as a success or a failure"
 }
+
+test_the_notice_waits_until_somebody_is_there_and_comes_once_a_day() {
+  set_up; back_up; days_pass 4
+  look; silent "nobody is logged in"
+  at_the_desktop; look; told || fail "alice logged in later, and got no notice"
+  look; silent "alice was told a moment ago"
+  days_pass 1; look; told || fail "a day later there is still no backup, and alice got no notice"
+}

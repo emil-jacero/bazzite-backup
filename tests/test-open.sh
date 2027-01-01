@@ -31,6 +31,7 @@ test_open_shows_all_backups_as_folders_until_ctrl_c() {
   grep -qF "$AT" "$SCREEN" || fail "it does not say that the folder is $AT: $(<"$SCREEN")"
   # alice looks with her own rights, as Dolphin does
   [[ $(letters alice) == "one two " ]] || fail "alice sees the letters '$(letters alice)', and not both"
+  # shellcheck disable=SC2016  # expanded by the bash of alice
   as alice bash -c 'cp "$(find "$1" -name film -type f 2>/dev/null | head -n 1)" ~/copy' _ "$AT" || fail "alice cannot copy the film"
   [[ $(sha256sum < $A/copy) == "$sum" ]] || fail "the copy is not as the film was"
   [[ -z $(letters bob) ]] || fail "bob reads the letters of alice"

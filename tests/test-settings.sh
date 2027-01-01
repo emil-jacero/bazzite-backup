@@ -21,7 +21,7 @@ test_settings_says_no_to_a_wrong_value_and_the_old_ones_go_on() {
   set_up; two_years; timer_on
   settings_to "SCHEDULE='*-*-* 03:15'" KEEP_DAILY=3 KEEP_WEEKLY=0 KEEP_MONTHLY=5 || fail "settings ended with $?"
   local before wrong out
-  for wrong in SCHEDULE=whenever "SCHEDULE='*-*-* 25:00'" 'SCHEDULE="daily' KEEP_DAILY=many WARN_AFTER_DAYS=soon; do
+  for wrong in SCHEDULE=whenever "SCHEDULE='*-*-* 25:00'" "SCHEDULE='2020-01-01 03:00'" 'SCHEDULE=*-*-* 04:15' 'SCHEDULE="daily' KEEP_DAILY=many WARN_AFTER_DAYS=soon; do
     if out=$(settings_to "$wrong"); then fail "$wrong went well: $out"; fi
     [[ -e /tmp/edited ]] || fail "no editor was opened"
     [[ $out == *"${wrong%%=*}"* || $wrong == *'"'* ]] || fail "it does not say that ${wrong%%=*} is wrong: $out"
@@ -81,5 +81,6 @@ test_init_a_second_time_keeps_the_schedule_and_the_days_of_the_notice() {
   settings_to "SCHEDULE='*-*-* 03:15'" WARN_AFTER_DAYS=10 || fail "settings ended with $?"
   timeout 120 $BB init --yes </dev/null || fail "the second init ended with $?"
   runs_at '*-*-* 03:15:00'
+  # shellcheck disable=SC1091  # made by the test
   [[ $(source /etc/bazzite-backup/config; echo "$SCHEDULE $WARN_AFTER_DAYS") == "*-*-* 03:15 10" ]] || fail "what was set is gone from the file"
 }

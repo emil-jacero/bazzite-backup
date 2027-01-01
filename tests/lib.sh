@@ -146,6 +146,7 @@ two_years() {
   local here=/tmp/two-years d hour
   if [[ ! -e $here/done ]]; then
     rm -rf "$here"; mkdir -p "$here/home/Documents"
+    # shellcheck disable=SC2016  # expanded by the inner bash
     (
       export RESTIC_REPOSITORY=$here/repo RESTIC_PASSWORD=$REPO_PASSWORD RESTIC_CACHE_DIR=$here/cache
       cd "$here/home"; echo 2025 > Documents/tax.ods

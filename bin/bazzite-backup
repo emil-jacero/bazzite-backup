@@ -16,12 +16,13 @@ SHARE=/usr/local/share/$NAME
 STATE=/var/lib/$NAME
 CACHE=/var/cache/$NAME
 BIND=/run/$NAME/home
+TIMER_CONF=/etc/systemd/system/$NAME.timer.d/schedule.conf
 
 usage() {
   cat <<USAGE
 $NAME $VERSION - restic backups of user homes on Bazzite / Fedora Atomic
 
-usage: $NAME <command> [options]
+usage: $NAME <command> [options]      (backup is a short name for it)
 
   init [options]     configure, initialise the repository, enable the timer
   run                perform a backup now (what the timer runs)
@@ -33,10 +34,10 @@ usage: $NAME <command> [options]
   open               show all backups as folders, until Ctrl-C
   settings           open the settings file, check it, and apply the schedule
   restic <args...>   run restic against the configured repository
-  status             timer, last result, latest snapshots
+  status             last success, next run, how many backups, and what is wrong
   reachable          exit 0 if the backend answers (used by ExecCondition)
   notify             failure hook (used by OnFailure)
-  look               look at the age of the last success (used by a daily timer)
+  look               look at the age of the last success (used by a timer)
   version
 
 init options (anything missing is prompted for unless --yes is given):
@@ -67,8 +68,9 @@ become_root() {
 }
 
 # ---------------------------------------------------------------- config ----
-load_config() {
-  [[ -r $CONF ]] || die "no config at $CONF - run: sudo $NAME init"
+load_config() { # [another settings file, to look at it without the secrets]
+  local conf=${1:-$CONF}
+  [[ -r $conf ]] || die "no config at $conf - run: sudo $NAME init"
   set -a
   HOME_ROOT=/var/home
   BACKUP_USERS=auto
@@ -82,17 +84,58 @@ load_config() {
   KEEP_DAILY=14
   KEEP_WEEKLY=8
   KEEP_MONTHLY=12
+  SCHEDULE=""
+  WARN_AFTER_DAYS=3
   # shellcheck disable=SC1090
-  source "$CONF"
+  source "$conf"
   # shellcheck disable=SC1090
-  [[ -r $SECRETS ]] && source "$SECRETS"
+  [[ -n ${1:-} || ! -r $SECRETS ]] || source "$SECRETS"
   # shellcheck disable=SC2034  # exported via set -a
   RESTIC_PASSWORD_FILE=$PW_FILE
   # shellcheck disable=SC2034
   RESTIC_CACHE_DIR=$CACHE
   set +a
-  [[ -n ${RESTIC_REPOSITORY:-} ]] || die "RESTIC_REPOSITORY is not set in $CONF"
+  [[ -n ${RESTIC_REPOSITORY:-} ]] || die "RESTIC_REPOSITORY is not set in $conf"
   [[ -n $REACHABILITY_URL ]] || REACHABILITY_URL=$(derive_reach_url "$RESTIC_REPOSITORY")
+}
+
+# what is wrong with the KEEP numbers that are loaded, or nothing
+keep_fault() {
+  local n
+  for n in KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY; do
+    [[ ${!n} =~ ^[0-9]{1,5}$ ]] || { echo "$n is '${!n}' in $CONF, and has to be a number"; return 0; }
+  done
+  (( 10#$KEEP_DAILY + 10#$KEEP_WEEKLY + 10#$KEEP_MONTHLY > 0 )) ||
+    echo "KEEP_DAILY, KEEP_WEEKLY and KEEP_MONTHLY are all 0 in $CONF, which would keep nothing"
+}
+
+# what is wrong with a settings file, or nothing. The file is read by bash, so a line that is no KEY=value is found by what bash says to it
+conf_fault() { # file
+  local out next
+  out=$(bash -n "$1" 2>&1) || { echo "the file cannot be read: ${out//"$1": /}"; return 0; }
+  # shellcheck disable=SC1090
+  out=$( ( set +eu; source "$1" ) 2>&1 >/dev/null ) || true
+  [[ -z $out ]] || { echo "a line is not understood: ${out//"$1": /}. A value with spaces needs quotes: SCHEDULE='*-*-* 03:15'"; return 0; }
+  (
+    load_config "$1"
+    out=$(keep_fault); [[ -z $out ]] || { echo "$out"; exit 0; }
+    [[ $WARN_AFTER_DAYS =~ ^[1-9][0-9]{0,3}$ ]] || { echo "WARN_AFTER_DAYS is '$WARN_AFTER_DAYS', and has to be a number of days from 1"; exit 0; }
+    [[ -n $SCHEDULE ]] || exit 0
+    out=$(LC_ALL=C systemd-analyze calendar -- "$SCHEDULE" 2>&1) || { echo "SCHEDULE is '$SCHEDULE', and systemd does not know such a time. An example: '*-*-* 03:15'"; exit 0; }
+    next=$(sed -n 's/^ *Next elapse: //p' <<<"$out")
+    [[ $next != never ]] || echo "SCHEDULE is '$SCHEDULE', and that time never comes"
+  ) 2>&1
+}
+
+# gives the timer the schedule of the settings. Without one, the schedule that the timer came with counts
+apply_schedule() {
+  if [[ -n $SCHEDULE ]]; then
+    install -d -m 0755 "${TIMER_CONF%/*}"
+    printf '# Written by %s from SCHEDULE in %s. Change it with: %s settings\n[Timer]\nOnCalendar=\nOnCalendar=%s\n' "$NAME" "$CONF" "$NAME" "$SCHEDULE" > "$TIMER_CONF"
+  else
+    rm -f /etc/systemd/system/bazzite-backup.timer.d/schedule.conf
+  fi
+  systemctl daemon-reload
 }
 
 # scheme://host[:port]/ of an s3: repository URL; empty for others
@@ -260,13 +303,7 @@ tidy() {
   [[ ! -s $STATE/cleanup-failed ]] || failed=$(<"$STATE/cleanup-failed")
   (( $(date +%s) - ${last:-0} >= 7 * 86400 )) || return 0
 
-  local n
-  for n in KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY; do
-    [[ ${!n} =~ ^[0-9]{1,5}$ ]] || why="$n is '${!n}' in $CONF, and has to be a number"
-  done
-  [[ -n $why ]] || (( 10#$KEEP_DAILY + 10#$KEEP_WEEKLY + 10#$KEEP_MONTHLY > 0 )) ||
-    why="KEEP_DAILY, KEEP_WEEKLY and KEEP_MONTHLY are all 0 in $CONF, which would keep nothing"
-
+  why=$(keep_fault)
   if [[ -z $why ]]; then
     log "cleanup: keeping $KEEP_DAILY daily, $KEEP_WEEKLY weekly and $KEEP_MONTHLY monthly backups"
     # prune stands by itself: after forget it would not run when only 'delete' had removed something.
@@ -410,7 +447,7 @@ cmd_restore() { # <path> [--from <backup>]
 
 # ---------------------------------------------------------------- delete ----
 cmd_delete() { # <backup>
-  (( $# == 1 )) && [[ -n $1 ]] || die "which backup? $NAME delete <backup>, see: $NAME history"
+  [[ $# -eq 1 && -n $1 ]] || die "which backup? $NAME delete <backup>, see: $NAME history"
   load_config
   local snaps id answer=""
   snaps=$(restic snapshots --no-lock --json) || die "the backups cannot be read"
@@ -424,13 +461,92 @@ cmd_delete() { # <backup>
   echo "deleted. Its room is freed by the next weekly cleanup"
 }
 
-# ------------------------------------------------------- open, settings ----
+# ------------------------------------------------------------------ open ----
+# Whether the store answers at all. restic itself goes on trying for many minutes
+store_answers() { [[ $REACHABILITY_URL != http*://* ]] || curl -s -o /dev/null --max-time 10 "$REACHABILITY_URL"; }
+
 cmd_open() {
-  die "open does nothing yet"
+  load_config
+  store_answers || die "the store does not answer: $REACHABILITY_URL"
+  local d
+  for d in "/run/$NAME"/open.*; do   # left by one that was killed: its folder is there and cannot be read
+    ls "$d" >/dev/null 2>&1 || umount -l "$d" 2>/dev/null || true
+    rmdir "$d" 2>/dev/null || true   # takes only an empty one that nothing is mounted on
+  done
+  mkdir -p "/run/$NAME"
+  # globals: close_it() runs from the EXIT trap
+  SHOWN=$(mktemp -d "/run/$NAME/open.XXXXXX") MOUNTER=""
+  chmod 0755 "$SHOWN"
+  close_it() {
+    trap '' INT TERM HUP
+    # -l: a window that still stands in the folder must not keep it open
+    ! mountpoint -q "$SHOWN" || umount -l "$SHOWN" || true
+    if [[ -n $MOUNTER ]]; then
+      kill "$MOUNTER" 2>/dev/null || true
+      for _ in $(seq 30); do kill -0 "$MOUNTER" 2>/dev/null || break; sleep 0.1; done
+      kill -9 "$MOUNTER" 2>/dev/null || true
+      wait "$MOUNTER" 2>/dev/null || true
+    fi
+    ! mountpoint -q "$SHOWN" || umount -l "$SHOWN" || true
+    rmdir "$SHOWN" 2>/dev/null || true
+  }
+  trap close_it EXIT
+  trap 'echo; echo "closed"; exit 0' INT TERM HUP
+
+  # Everybody sees what the rights of the files let them see. Without a lock, because a backup and its cleanup have to go on meanwhile.
+  # The names of the folders begin with the time, and end with what history and --from call the backup
+  echo "All backups are being opened in this folder, one folder for each:"
+  echo "  $SHOWN"
+  restic mount --no-lock --allow-other --time-template 2006-01-02_15.04 --path-template '%T_%i' "$SHOWN" >/dev/null &
+  MOUNTER=$!
+  until mountpoint -q "$SHOWN"; do
+    kill -0 "$MOUNTER" 2>/dev/null || die "restic could not show the backups"
+    sleep 0.1
+  done
+  echo "It is open. The homes are in run/$NAME/home inside each of them. Copy out what you need, nothing can be changed there."
+  echo "Press Ctrl-C to close it."
+  wait "$MOUNTER" || die "restic ended, and the folder is closed"
 }
 
+# -------------------------------------------------------------- settings ----
+# The editor runs as the person and not as root, on a copy: so it has their own settings and can open a window.
+# Only the checked copy is then taken over with sudo.
 cmd_settings() {
-  die "settings does nothing yet"
+  [[ -e $CONF ]] || die "nothing is set up yet, run first: $NAME init"
+  [[ $EUID -eq 0 ]] || sudo -v || die "the settings can be changed only with sudo"
+  local editor=() answer fault
+  read -ra editor <<<"${VISUAL:-${EDITOR:-}}"
+  (( ${#editor[@]} )) || { if command -v nano >/dev/null; then editor=(nano); else editor=(vi); fi; }
+  COPY=$(mktemp --suffix=.conf); trap 'rm -f -- "${COPY:?}"' EXIT
+  if [[ -r $CONF ]]; then cat "$CONF" > "$COPY"; else sudo cat "$CONF" | cat > "$COPY"; fi
+  while true; do
+    "${editor[@]}" "$COPY" || die "the editor ended with a failure. Nothing was changed"
+    fault=$(conf_fault "$COPY")
+    [[ -n $fault ]] || break
+    echo "$fault" >&2
+    answer=no
+    [[ ! -t 0 ]] || read -rp "Open it again? [Y/n]: " answer || answer=no
+    [[ ${answer,,} != n* ]] || die "nothing was changed, and the old settings go on"
+  done
+  if [[ $EUID -eq 0 ]]; then take_settings "$COPY"; else sudo -- "$(realpath "$0")" take-settings "$COPY"; fi
+}
+
+take_settings() { # file
+  need_root settings
+  local fault
+  # root's own copy, so that what is checked is what is taken
+  NEW=$(mktemp "$CONF.XXXXXX"); trap 'rm -f -- "${NEW:?}" "${COPY:-$NEW}"' EXIT
+  cat -- "$1" > "$NEW"
+  fault=$(conf_fault "$NEW")
+  [[ -z $fault ]] || die "$fault. Nothing was changed"
+  if cmp -s "$NEW" "$CONF"; then
+    echo "the settings are as they were"
+  else
+    chmod --reference="$CONF" "$NEW"; mv -f "$NEW" "$CONF"; echo "the settings are saved"
+  fi
+  load_config
+  apply_schedule
+  echo "next run: $(next_run)"
 }
 
 # ------------------------------------------------------------- reachable ----
@@ -450,13 +566,35 @@ cmd_notify() {
   tell_desktop "Backup failed on $(uname -n)" "Run: journalctl -u $NAME"
 }
 
-# the daily look at the age of the last success
+# How many whole days ago the last backup succeeded, or init ran when none ever did
+days_without() {
+  local since=""
+  [[ ! -s $STATE/last-success ]] || since=$(date -d "$(<"$STATE/last-success")" +%s 2>/dev/null) || since=""
+  [[ -n $since || ! -s $STATE/set-up ]] || since=$(date -d "$(<"$STATE/set-up")" +%s 2>/dev/null) || since=""
+  [[ -n $since ]] || since=$(stat -c %Y "$CONF")
+  echo $(( ($(date +%s) - since) / 86400 ))
+}
+warn_after() { if [[ $WARN_AFTER_DAYS =~ ^[1-9][0-9]{0,3}$ ]]; then echo "$WARN_AFTER_DAYS"; else echo 3; fi; }
+
+# The look at the age of the last success. It comes every hour, because nobody may be logged in at a fixed one,
+# and it tells once a day: only a notice that reached somebody counts.
 cmd_look() {
   need_root look
+  load_config
+  local days last=0
+  days=$(days_without)
+  (( days >= $(warn_after) )) || return 0
+  [[ ! -s $STATE/last-warning ]] || last=$(date -d "$(<"$STATE/last-warning")" +%s 2>/dev/null) || last=0
+  (( $(date +%s) - last >= 23 * 3600 )) || return 0
+  log "no backup has succeeded for $days days"
+  mkdir -p "$STATE"
+  tell_desktop "No backup for $days days on $(uname -n)" "No backup has succeeded for $days days. See what is wrong: $NAME status"
+  [[ $TOLD != true ]] || date -Is > "$STATE/last-warning"
 }
 
-# a notice for everybody who is logged in at a desktop. That it cannot be shown is no failure
+# a notice for everybody who is logged in at a desktop. That it cannot be shown is no failure. TOLD says whether it reached anybody
 tell_desktop() { # title, text
+  TOLD=false
   [[ $NOTIFY_DESKTOP == true ]] || return 0
   local uid user seen=" "
   while read -r _ uid user _; do
@@ -465,22 +603,43 @@ tell_desktop() { # title, text
     seen+="$uid "
     [[ -S /run/user/$uid/bus ]] || continue
     runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-      XDG_RUNTIME_DIR="/run/user/$uid" notify-send -a "$NAME" -u critical "$1" "$2" </dev/null >/dev/null 2>&1 || true
+      XDG_RUNTIME_DIR="/run/user/$uid" notify-send -a "$NAME" -u critical "$1" "$2" </dev/null >/dev/null 2>&1 || continue
+    TOLD=true
   done < <(loginctl list-sessions --no-legend 2>/dev/null)
 }
 
 # ---------------------------------------------------------------- status ----
+next_run() {
+  local next
+  if ! systemctl is-active -q "$NAME.timer"; then echo "none, the timer is off. Turn it on: sudo systemctl enable --now $NAME.timer"; return 0; fi
+  next=$(systemctl show "$NAME.timer" -p NextElapseUSecRealtime --value)
+  if [[ -n $next ]]; then date -d "$next" '+%F %H:%M' 2>/dev/null || echo "$next"; else echo "not known, one may be going on now"; fi
+}
+# a time that was noted, or never
+noted() { if [[ -s $STATE/$1 ]]; then date -d "$(<"$STATE/$1")" '+%F %H:%M' 2>/dev/null || echo "not readable"; else echo never; fi; }
+
 cmd_status() {
   need_root status
   load_config
+  local snaps="" count="not known" wrong=() days fault
+  if ! store_answers; then wrong+=("the store does not answer: $REACHABILITY_URL")
+  elif ! snaps=$(timeout -k 5 40 restic snapshots --no-lock --json --host "$(uname -n)"); then wrong+=("the backups cannot be read")
+  else count=$(jq length <<<"$snaps"); fi
+
+  days=$(days_without)
+  (( days < $(warn_after) )) || wrong+=("no backup has succeeded for $days days")
+  [[ ! -s $STATE/last-failure ]] || wrong+=("the backup of $(noted last-failure) failed, see: journalctl -u $NAME")
+  [[ ! -s $STATE/cleanup-failed ]] || wrong+=("the cleanup failed, $(<"$STATE/cleanup-failed")")
+  fault=$(conf_fault "$CONF")
+  [[ -z $fault ]] || wrong+=("$fault")
+
   echo "repository:   $RESTIC_REPOSITORY"
-  echo "last success: $(cat "$STATE/last-success" 2>/dev/null || echo never)"
-  [[ -f $STATE/last-failure ]] && echo "last failure: $(cat "$STATE/last-failure")"
-  echo "last cleanup: $(cat "$STATE/last-cleanup" 2>/dev/null || echo never)"
-  [[ ! -s $STATE/cleanup-failed ]] || echo "the cleanup FAILED, $(<"$STATE/cleanup-failed")"
-  systemctl list-timers "$NAME.timer" --no-pager --no-legend 2>/dev/null | awk '{print "next run:     " $1, $2, $3, $4}' || true
+  echo "last success: $(noted last-success)"
+  echo "next run:     $(next_run)"
+  echo "backups:      $count"
+  echo "last cleanup: $(noted last-cleanup)"
   echo
-  restic snapshots --latest 3 --compact
+  if (( ${#wrong[@]} )); then printf 'WRONG: %s\n' "${wrong[@]}"; else echo "nothing is wrong"; fi
 }
 
 # ------------------------------------------------------------------ init ----
@@ -519,6 +678,11 @@ try_key() { # endpoint, bucket, key, secret, region
     404) die "the store has no bucket $2" ;;
     *)   die "the store answered $code when asked for the bucket $2" ;;
   esac
+}
+
+# a value as a person would write it into the settings
+quoted() {
+  if [[ $1 =~ ^[A-Za-z0-9_./:@%+-]*$ ]]; then printf '%s' "$1"; elif [[ $1 != *\'* && $1 != *$'\n'* ]]; then printf "'%s'" "$1"; else printf '%q' "$1"; fi
 }
 
 cmd_init() {
@@ -613,8 +777,8 @@ cmd_init() {
   [[ -n $PING ]]      || PING=$(old_value "$CONF" PING_URL)
   [[ -n $DESKTOP ]]   || DESKTOP=$(old_value "$CONF" NOTIFY_DESKTOP)
   local key value more=""
-  for key in REACHABILITY_URL PING_KIND BACKUP_TAG KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY; do   # no option sets these, so a change by hand must not get lost
-    value=$(old_value "$CONF" "$key"); [[ -z $value ]] || more+=$(printf '%s=%q' "$key" "$value")$'\n'
+  for key in REACHABILITY_URL PING_KIND BACKUP_TAG; do   # no option sets these, so a change by hand must not get lost
+    value=$(old_value "$CONF" "$key"); [[ -z $value ]] || more+="$key=$(quoted "$value")"$'\n'
   done
   [[ $REPO == "$old_repo" ]] || more=$(sed '/^REACHABILITY_URL=/d' <<<"$more")
   local home_root snapper_config
@@ -624,12 +788,36 @@ cmd_init() {
   install -d -m 0755 "$CONF_DIR"
   install -d -m 0700 "$STATE" "$CACHE"
   umask 077
+  NEW=$(mktemp "$CONF.XXXXXX"); trap 'rm -f -- "${NEW:?}"' EXIT
+  kept() { local v; v=$(old_value "$CONF" "$1"); printf '%s=%s\n' "$1" "$(quoted "${v:-$2}")"; }
   {
-    echo "# $NAME configuration - see $SHARE/config.example for every key"
-    printf '%s=%q\n' RESTIC_REPOSITORY "$REPO" HOME_ROOT "${home_root:-/var/home}" BACKUP_USERS "${USERS_OPT:-auto}" \
-      EXTRA_PATHS "${EXTRA:-/etc}" SNAPPER_CONFIG "${snapper_config:-auto}" PING_URL "$PING" NOTIFY_DESKTOP "${DESKTOP:-true}"
+    echo "# Settings of $NAME. Change them with: $NAME settings"
+    echo "# Every key is explained in $SHARE/config.example"
+    echo
+    echo "# When to back up, as systemd writes times. Try one with: systemd-analyze calendar '*-*-* 03:15'"
+    kept SCHEDULE '*-*-* 00,12:00'
+    echo
+    echo "# How many old backups stay: the last one of each of so many days, weeks and months"
+    kept KEEP_DAILY 14; kept KEEP_WEEKLY 8; kept KEEP_MONTHLY 12
+    echo
+    echo "# A notice comes when no backup has succeeded for so many days"
+    kept WARN_AFTER_DAYS 3
+    echo
+    for key in RESTIC_REPOSITORY="$REPO" HOME_ROOT="${home_root:-/var/home}" BACKUP_USERS="${USERS_OPT:-auto}" EXTRA_PATHS="${EXTRA:-/etc}" \
+        SNAPPER_CONFIG="${snapper_config:-auto}" PING_URL="$PING" NOTIFY_DESKTOP="${DESKTOP:-true}"; do
+      printf '%s=%s\n' "${key%%=*}" "$(quoted "${key#*=}")"
+    done
     printf '%s' "$more"
-  } > "$CONF"
+  } > "$NEW"
+  local fault; fault=$(conf_fault "$NEW")
+  [[ -z $fault ]] || die "$fault. Nothing was changed"
+  mv -f "$NEW" "$CONF"
+  # what was noted about runs belongs to the repository that they went to
+  if [[ $REPO != "$old_repo" ]]; then
+    rm -f /var/lib/bazzite-backup/last-success /var/lib/bazzite-backup/last-failure /var/lib/bazzite-backup/last-cleanup \
+      /var/lib/bazzite-backup/cleanup-failed /var/lib/bazzite-backup/last-warning /var/lib/bazzite-backup/set-up
+  fi
+  [[ -s $STATE/set-up ]] || date -Is > "$STATE/set-up"
   {
     printf 'AWS_ACCESS_KEY_ID=%q\nAWS_SECRET_ACCESS_KEY=%q\n' "$S3_KEY" "$S3_SECRET"
     [[ -z $S3_REGION ]] || printf 'AWS_DEFAULT_REGION=%q\n' "$S3_REGION"
@@ -669,10 +857,10 @@ cmd_init() {
     restic init
   fi
 
-  if systemctl daemon-reload 2>/dev/null && systemctl enable --now "$NAME.timer" >/dev/null 2>&1; then
-    log "timer enabled: $(systemctl list-timers "$NAME.timer" --no-pager --no-legend | awk '{print $1, $2, $3}')"
+  if apply_schedule 2>/dev/null && systemctl enable --now "$NAME.timer" "$NAME-look.timer" >/dev/null 2>&1; then
+    log "timer enabled, next run: $(next_run)"
   else
-    log "warning: could not enable $NAME.timer (no systemd?) - enable it manually"
+    log "warning: could not enable $NAME.timer and $NAME-look.timer (no systemd?) - enable them manually"
   fi
   echo
   echo "users:   ${USERS[*]}"
@@ -690,7 +878,8 @@ case ${1:-} in
   restore)   become_root "$@"; shift; cmd_restore "$@" ;;
   delete)    become_root "$@"; shift; cmd_delete "$@" ;;
   open)      become_root "$@"; cmd_open ;;
-  settings)  become_root "$@"; cmd_settings ;;
+  settings)  cmd_settings ;;
+  take-settings) take_settings "${2:?}" ;;   # the second half of settings, started by it with sudo
   restic)    become_root "$@"; shift; load_config; exec restic "$@" ;;
   status)    become_root "$@"; cmd_status ;;
   reachable) cmd_reachable ;;

@@ -8,10 +8,13 @@ mkdir -p /run/systemd/system/bazzite-backup.service.d
 printf '[Unit]\nConditionACPower=\n' > /run/systemd/system/bazzite-backup.service.d/any-power.conf
 /src/install.sh >/dev/null 2>&1 || { echo "install.sh failed" >&2; exit 2; }
 
+# no name given: every test
+wanted() { local part; (( $# > 1 )) || return 0; for part in "${@:2}"; do [[ $1 != *"$part"* ]] || return 0; done; return 1; }
+
 good=0 bad=0
 for file in /src/tests/test-*.sh; do
   while read -r name; do
-    [[ $name == *"${1:-}"* ]] || continue
+    wanted "$name" "$@" || continue
     if out=$(bash -euo pipefail -c 'source /src/tests/lib.sh; source "$1"; reset; "$2"' - "$file" "$name" 2>&1); then
       echo "ok    $name"; good=$((good+1))
     else

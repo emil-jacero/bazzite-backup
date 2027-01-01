@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# Runs the tests: tests/run.sh [part of a test's name]
+# Runs the tests: tests/run.sh [part of a test's name]...    Several at the same time do not disturb each other
 # All of it happens in containers that are thrown away: a RustFS, and a made-up laptop. Their network has no way out, and nothing
 # of this computer is changed. It needs podman, because the made-up laptop has a systemd of its own.
 set -euo pipefail
