@@ -1,0 +1,13 @@
+# The made-up laptop of the tests: two people, homes as on Bazzite, and the programs that the script calls.
+FROM docker.io/restic/restic:0.19.1 AS restic
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y -q install acl curl diffutils findutils fuse jq procps-ng rclone socat sudo systemd util-linux util-linux-script && dnf -q clean all
+COPY --from=restic /usr/bin/restic /usr/bin/restic
+# /home is a link to /var/home on Atomic, while passwd says /home
+RUN rm -rf /home && mkdir -p /var/home && ln -s var/home /home \
+  && groupadd -g 1500 family && useradd -u 1001 -m -G family alice && useradd -u 1002 -m bob \
+  && echo 'alice ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/alice && chmod 0440 /etc/sudoers.d/alice \
+  && touch /made-up-laptop
+# Who is logged in is made up by the tests, so logind must not make sessions of its own
+RUN systemctl mask systemd-logind.service
+CMD ["/usr/lib/systemd/systemd", "--unit=basic.target"]

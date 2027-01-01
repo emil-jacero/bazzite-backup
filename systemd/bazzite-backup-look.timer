@@ -1,0 +1,11 @@
+[Unit]
+Description=bazzite-backup: hourly look at the age of the last backup
+Documentation=https://github.com/emil-jacero/bazzite-backup
+
+[Timer]
+# Hourly, because nobody may be logged in at a fixed hour. A notice comes at most once a day
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
