@@ -14,13 +14,8 @@ KEEP_MONTHLY=12
 # A desktop notice comes, once a day, when no backup has succeeded for so many days.
 WARN_AFTER_DAYS=3
 
-# Backend type, informational: rest or s3.
-BACKEND=rest
-
-# restic repository URL. Any restic backend works; init builds these two forms:
-#   rest:http://10.0.0.2:30248/<rest-user>/<hostname>
-#   s3:https://s3.example.com/<bucket>/<hostname>
-RESTIC_REPOSITORY=rest:http://10.0.0.2:30248/alice/laptop
+# Where the backups are: s3:https://<address of the storage>/<bucket>/<name of this computer>
+RESTIC_REPOSITORY=s3:https://s3.example.com/laptop-backup/laptop
 
 # Where user homes live. /var/home on Fedora Atomic and Bazzite.
 HOME_ROOT=/var/home

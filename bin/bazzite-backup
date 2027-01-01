@@ -5,13 +5,14 @@
 # https://github.com/emil-jacero/bazzite-backup
 set -euo pipefail
 
-VERSION=0.1.0
+VERSION=0.2.0
 NAME=bazzite-backup
 CONF_DIR=/etc/$NAME
 CONF=$CONF_DIR/config
 SECRETS=$CONF_DIR/secrets
 PW_FILE=$CONF_DIR/repo-password
 EXCLUDES=$CONF_DIR/excludes
+OLD=$CONF_DIR/old-restic-server
 SHARE=/usr/local/share/$NAME
 STATE=/var/lib/$NAME
 CACHE=/var/cache/$NAME
@@ -118,6 +119,7 @@ conf_fault() { # file
   [[ -z $out ]] || { echo "a line is not understood: ${out//"$1": /}. A value with spaces needs quotes: SCHEDULE='*-*-* 03:15'"; return 0; }
   (
     load_config "$1"
+    [[ $RESTIC_REPOSITORY == s3:* ]] || { echo "RESTIC_REPOSITORY is '$RESTIC_REPOSITORY', and has to begin with s3: . $NAME init sets it"; exit 0; }
     out=$(keep_fault); [[ -z $out ]] || { echo "$out"; exit 0; }
     [[ $WARN_AFTER_DAYS =~ ^[1-9][0-9]{0,3}$ ]] || { echo "WARN_AFTER_DAYS is '$WARN_AFTER_DAYS', and has to be a number of days from 1"; exit 0; }
     [[ -n $SCHEDULE ]] || exit 0
@@ -146,6 +148,12 @@ derive_reach_url() {
     *)      return 0 ;;
   esac
   sed -E 's#^([a-z]+://[^/]+).*#\1/#' <<<"$u"
+}
+
+# The settings of version 0.1.0 can name a restic server, which this version does not speak to
+only_s3() {
+  load_config
+  [[ $RESTIC_REPOSITORY == s3:* ]] || die "the settings are for $RESTIC_REPOSITORY, and this version backs up to S3 only. Set it up with: $NAME init"
 }
 
 resolve_users() {
@@ -181,7 +189,7 @@ write_manifests() {
   local u dir
   for u in "${USERS[@]}"; do
     dir=$HOME_ROOT/$u/.local/state/$NAME
-    install -d -o "$u" -g "$u" "$dir"
+    runuser -u "$u" -- mkdir -p "$dir" || { log "warning: no manifests for $u, as $dir cannot be made"; continue; }   # as the person, so that the folders above are theirs too
     rpm-ostree status --json                                 > "$dir/rpm-ostree-status.json" 2>/dev/null || true
     flatpak list --app --columns=application,origin,branch  > "$dir/flatpaks-system.tsv"    2>/dev/null || true
     runuser -u "$u" -- flatpak list --user --app --columns=application,origin,branch \
@@ -200,6 +208,8 @@ write_manifests() {
 expand_excludes() {
   local line u
   echo "$BIND/.snapshots"
+  # the password never leaves the computer, not even encrypted with itself
+  echo "$PW_FILE"; echo "$OLD*/${PW_FILE##*/}"
   [[ -r $EXCLUDES ]] || return 0
   while IFS= read -r line; do
     line=${line%%#*}; line=${line%"${line##*[![:space:]]}"}
@@ -231,7 +241,7 @@ ping_url() { # ok | fail
 # ------------------------------------------------------------------ run ----
 cmd_run() {
   need_root run
-  load_config
+  only_s3
   resolve_users
   mkdir -p "$STATE" "$CACHE" "$BIND"
   # two runs at once would take the mount away from each other
@@ -351,7 +361,7 @@ who_holds() {
 }
 
 cmd_history() { # [path]
-  load_config
+  only_s3
   (( $# <= 1 )) || die "history takes one path. Put a path with spaces in quotes"
   local snaps; snaps=$(restic snapshots --no-lock --json) || die "the backups cannot be read"
   if (( $# == 0 )); then
@@ -403,7 +413,7 @@ cmd_restore() { # <path> [--from <backup>]
     shift
   done
   [[ -n $want ]] || die "which file or folder? $NAME restore <path> [--from <backup>]"
-  load_config
+  only_s3
   local path stored snaps id hit
   path=$(real_path "$want"); stored=$(stored_path "$path")
   [[ $path != / ]] || die "restore takes a file or a folder, and not the whole disk"
@@ -448,7 +458,7 @@ cmd_restore() { # <path> [--from <backup>]
 # ---------------------------------------------------------------- delete ----
 cmd_delete() { # <backup>
   [[ $# -eq 1 && -n $1 ]] || die "which backup? $NAME delete <backup>, see: $NAME history"
-  load_config
+  only_s3
   local snaps id answer=""
   snaps=$(restic snapshots --no-lock --json) || die "the backups cannot be read"
   id=$(one_backup "$snaps" "$1") || die "there is no single backup $1, see: $NAME history"
@@ -466,7 +476,7 @@ cmd_delete() { # <backup>
 store_answers() { [[ $REACHABILITY_URL != http*://* ]] || curl -s -o /dev/null --max-time 10 "$REACHABILITY_URL"; }
 
 cmd_open() {
-  load_config
+  only_s3
   store_answers || die "the store does not answer: $REACHABILITY_URL"
   local d
   for d in "/run/$NAME"/open.*; do   # left by one that was killed: its folder is there and cannot be read
@@ -552,8 +562,7 @@ take_settings() { # file
 # ------------------------------------------------------------- reachable ----
 cmd_reachable() {
   load_config
-  [[ -n $REACHABILITY_URL ]] || exit 0
-  curl -s -o /dev/null --max-time 10 "$REACHABILITY_URL"
+  store_answers   # settings for another kind of store go through, so that run says aloud what is wrong
 }
 
 # ---------------------------------------------------------------- notify ----
@@ -622,7 +631,8 @@ cmd_status() {
   need_root status
   load_config
   local snaps="" count="not known" wrong=() days fault
-  if ! store_answers; then wrong+=("the store does not answer: $REACHABILITY_URL")
+  if [[ $RESTIC_REPOSITORY != s3:* ]]; then :   # conf_fault says it below
+  elif ! store_answers; then wrong+=("the store does not answer: $REACHABILITY_URL")
   elif ! snaps=$(timeout -k 5 40 restic snapshots --no-lock --json --host "$(uname -n)"); then wrong+=("the backups cannot be read")
   else count=$(jq length <<<"$snaps"); fi
 
@@ -685,6 +695,17 @@ quoted() {
   if [[ $1 =~ ^[A-Za-z0-9_./:@%+-]*$ ]]; then printf '%s' "$1"; elif [[ $1 != *\'* && $1 != *$'\n'* ]]; then printf "'%s'" "$1"; else printf '%q' "$1"; fi
 }
 
+# The settings, the login and the password for the old restic server, as they are, in a folder that only root can open.
+# One that is there already, from before somebody went back to the old version, is left alone
+keep_old() {
+  local to=$OLD n=1 f part
+  while [[ -e $to ]]; do n=$((n+1)); to=$OLD-$n; done
+  part=$(mktemp -d "$CONF_DIR/.old.XXXXXX")   # made with the rights 700
+  for f in "$CONF" "$SECRETS" "$PW_FILE"; do [[ ! -e $f ]] || cp -p -- "$f" "$part/"; done
+  mv -T -- "$part" "$to"
+  log "kept the settings and the login of the old restic server in $to"
+}
+
 cmd_init() {
   need_root init
   local REPO="" S3_ENDPOINT="" S3_BUCKET="" S3_KEY="" S3_SECRET="${BB_S3_SECRET:-}" S3_REGION=""
@@ -722,6 +743,7 @@ cmd_init() {
   # What is given now wins. What is not comes from the settings that are there, so that a second init only needs the changes
   local old_repo old_key parts='^s3:(https?://[^/]+)/([^/]+)/(.+)$'
   old_repo=$(old_value "$CONF" RESTIC_REPOSITORY)
+  local was=$old_repo
   [[ $old_repo == s3:* ]] || old_repo=""   # the address of the old restic server is never taken over
   [[ ! -r $CONF ]] || echo "existing config found at $CONF - what you do not change stays"
   if [[ -z $REPO && -z $S3_ENDPOINT$S3_BUCKET$REPO_NAME ]]; then REPO=$old_repo; fi
@@ -811,6 +833,7 @@ cmd_init() {
   } > "$NEW"
   local fault; fault=$(conf_fault "$NEW")
   [[ -z $fault ]] || die "$fault. Nothing was changed"
+  [[ -z $was || $was == s3:* ]] || keep_old
   mv -f "$NEW" "$CONF"
   # what was noted about runs belongs to the repository that they went to
   if [[ $REPO != "$old_repo" ]]; then
@@ -880,7 +903,7 @@ case ${1:-} in
   open)      become_root "$@"; cmd_open ;;
   settings)  cmd_settings ;;
   take-settings) take_settings "${2:?}" ;;   # the second half of settings, started by it with sudo
-  restic)    become_root "$@"; shift; load_config; exec restic "$@" ;;
+  restic)    become_root "$@"; shift; only_s3; exec restic "$@" ;;
   status)    become_root "$@"; cmd_status ;;
   reachable) cmd_reachable ;;
   notify)    cmd_notify ;;

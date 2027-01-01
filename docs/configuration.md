@@ -1,12 +1,17 @@
 # Configuration reference
 
-`bazzite-backup init` writes `/etc/bazzite-backup/config`. Edit it by hand or
-re-run `init`; the timer picks changes up on the next run. Keys and defaults:
+`backup init` writes `/etc/bazzite-backup/config`. Change it with `backup settings`,
+which opens it in your editor, refuses wrong values, and applies the schedule. A value
+with spaces needs quotes.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `BACKEND` | `rest` | `rest` or `s3`, informational |
-| `RESTIC_REPOSITORY` | (required) | restic repository URL. Any restic backend works, not only the two `init` knows |
+| `SCHEDULE` | `'*-*-* 00,12:00'` | when to back up, as systemd writes times. See below |
+| `KEEP_DAILY` | `14` | how many daily backups stay: the last one of each day |
+| `KEEP_WEEKLY` | `8` | how many weekly ones |
+| `KEEP_MONTHLY` | `12` | how many monthly ones. All three at 0 is refused |
+| `WARN_AFTER_DAYS` | `3` | a notice comes, once a day, when no backup has succeeded for so many days |
+| `RESTIC_REPOSITORY` | (required) | where the backups are: `s3:https://s3.example.com/<bucket>/<name>` |
 | `HOME_ROOT` | `/var/home` | directory that contains user homes and is a btrfs subvolume |
 | `BACKUP_USERS` | `auto` | space-separated user names, or `auto` = every dir in `HOME_ROOT` owned by uid >= 1000 |
 | `EXTRA_PATHS` | `/etc` | extra roots, backed up live (not from the snapshot). Consider `/var/lib/libvirt`, `/var/lib/containers` |
@@ -14,17 +19,14 @@ re-run `init`; the timer picks changes up on the next run. Keys and defaults:
 | `REACHABILITY_URL` | derived | URL probed before a run; any HTTP status = up. Derived from the repository URL when empty; set to `skip` to disable |
 | `PING_URL` | empty | healthchecks.io check URL or ntfy topic URL |
 | `PING_KIND` | `auto` | `healthchecks`, `ntfy`, or `auto` (ntfy when the URL contains "ntfy") |
-| `NOTIFY_DESKTOP` | `true` | desktop notification to logged-in users on failure |
+| `NOTIFY_DESKTOP` | `true` | notices on the desktop |
 | `BACKUP_TAG` | `bazzite-backup` | tag on every snapshot |
 
-Secrets in `/etc/bazzite-backup/secrets` (0600): `RESTIC_REST_USERNAME`,
-`RESTIC_REST_PASSWORD` for REST; `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-optional `AWS_DEFAULT_REGION` for S3. Any other restic environment variable can
-go there too, for example `RESTIC_COMPRESSION=max`.
+Secrets in `/etc/bazzite-backup/secrets` (0600): `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, optional `AWS_DEFAULT_REGION`.
 
-`/etc/bazzite-backup/repo-password` holds the repository password. Same
-password on every machine that shares a repository; different machines with
-different repositories can use different passwords.
+`/etc/bazzite-backup/repo-password` holds the password of the backups. It is the only
+file that is never backed up. Keep a copy in your password manager, and nowhere else.
 
 ## Excludes
 
@@ -41,18 +43,26 @@ Game *saves* and launcher configs stay included.
 
 ## Schedule
 
-The timer runs at 00:00 and 12:00 with up to 30 minutes jitter, and catches up
-after a missed slot. Change it with a drop-in, not by editing the unit:
+`SCHEDULE` takes a time as systemd writes it. Each run starts up to 30 minutes later,
+and one that the computer slept through is caught up.
 
-```
-sudo systemctl edit bazzite-backup.timer
-```
+| Value | When |
+|---|---|
+| `'*-*-* 00,12:00'` | every day at 00:00 and 12:00 |
+| `'*-*-* 20:00'` | every day at 20:00 |
+| `hourly` | every hour |
+| `'Mon..Fri 18:30'` | on working days at 18:30 |
 
-```
-[Timer]
-OnCalendar=
-OnCalendar=*-*-* 20:00
-```
+To try one: `systemd-analyze calendar '*-*-* 20:00'`.
+
+## How long backups stay
+
+Once a week, after a good backup, those that none of the `KEEP_` numbers keeps are
+deleted. Backups of other computers are never touched. After that 2 % of the data is
+read and checked. When any of this fails, the backup itself still counts, and you get
+a notice. `backup delete` deletes a single backup.
+
+## When nothing runs
 
 The service only starts on AC power (`ConditionACPower=true`) and only when
 `REACHABILITY_URL` answers. Both are silent skips, not failures.

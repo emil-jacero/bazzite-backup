@@ -125,3 +125,13 @@ test_restore_keeps_the_ending_of_a_name_at_the_end() {
   # nothing of the work in between stays behind
   [[ -z $(find $A -name '.bazzite-backup-restore*') ]] || fail "a working folder was left behind"
 }
+
+test_a_whole_home_comes_back_on_a_new_computer() {
+  put $A/Documents/letter.txt "dear bank" alice:alice 0600; put $A/.config/app.conf on alice:family 0640; ln -s Documents/letter.txt $A/link
+  init_s3 laptop || fail "init ended with $?"
+  back_up; local before; before=$(picture $A)
+  rm -rf /etc/bazzite-backup/{config,secrets,repo-password} /var/lib/bazzite-backup /var/cache/bazzite-backup; find $A -mindepth 1 -delete; put $A/new.txt new
+  init_s3 laptop || fail "init on the new computer ended with $?"
+  quiet $BB restic restore latest:/run/bazzite-backup/home/alice --target $A   # as docs/restore.md says it
+  rm $A/new.txt; [[ $(picture $A) == "$before" ]] || fail "the home is not as it was: $(diff <(echo "$before") <(picture $A))"
+}

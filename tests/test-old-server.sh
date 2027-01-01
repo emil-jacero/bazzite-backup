@@ -83,3 +83,22 @@ test_init_makes_no_folder_for_an_old_server_when_there_was_none() {
   init_s3 second || fail "the second init ended with $?"
   [[ ! -e $OLD ]] || fail "$OLD is there, and this laptop never had such a server"
 }
+
+test_before_init_the_settings_of_the_old_server_are_refused_aloud() {
+  set_up_old; timer_on
+  local out; if out=$($BB run 2>&1 </dev/null); then fail "a backup went to the old server: $out"; fi
+  [[ $out == *init* ]] || fail "it does not name init: $out"
+  out=$(timeout 30 $BB status 2>&1) || fail "status ended with $?"
+  [[ $out == *WRONG*init* ]] || fail "status does not say what to do: $out"
+  systemctl start bazzite-backup.service || true
+  for _ in $(seq 50); do [[ ! -s /var/lib/bazzite-backup/last-failure ]] || break; sleep 0.2; done   # systemd starts the notice after the run has ended
+  [[ -s /var/lib/bazzite-backup/last-failure ]] || fail "the timed run was skipped in silence: $(systemctl show bazzite-backup.service -p Result)"
+}
+
+test_no_password_is_in_the_backup_itself() {
+  set_up_old; init_again || fail "init ended with $?"
+  back_up
+  local held; held=$($BB restic ls latest)
+  [[ $held == */etc/bazzite-backup/config* && $held == */old-restic-server/config* ]] || fail "the settings are not in the backup, so this proves nothing"
+  ! grep repo-password <<<"$held" || fail "the password is in the backup"
+}

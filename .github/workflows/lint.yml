@@ -6,8 +6,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck
-      - run: shellcheck -x bin/bazzite-backup install.sh uninstall.sh server/truenas-maintenance.sh tests/*.sh
-      - run: bash -n bin/bazzite-backup install.sh uninstall.sh server/truenas-maintenance.sh tests/*.sh
+      - run: shellcheck -x bin/bazzite-backup install.sh uninstall.sh tests/*.sh
+      - run: bash -n bin/bazzite-backup install.sh uninstall.sh tests/*.sh
       - name: systemd-analyze verify
         run: |
           sudo install -m 0755 bin/bazzite-backup /usr/local/bin/bazzite-backup

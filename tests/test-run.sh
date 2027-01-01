@@ -25,3 +25,12 @@ test_a_timed_run_goes_on_when_the_check_of_the_store_is_switched_off() {
   systemctl start bazzite-backup.service || true
   [[ -s /var/lib/bazzite-backup/last-success ]] || fail "no backup was made: $(systemctl show bazzite-backup.service -p Result)"
 }
+
+test_the_first_backup_leaves_a_fresh_home_to_its_owner() {
+  set_up; back_up
+  local who wrong
+  for who in alice bob; do
+    wrong=$(find /var/home/$who ! -user $who)
+    [[ -z $wrong && -d /var/home/$who/.local/state/bazzite-backup ]] || fail "this in the home of $who is not theirs: $wrong"
+  done
+}
